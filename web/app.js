@@ -82,15 +82,101 @@ async function request(endpoint, method = 'GET') {
     headers: { 'X-ArchPilot': '1' },
     signal: AbortSignal.timeout(55000),
   })
-  if (!response.ok) throw new Error(response.status === 503 ? await response.text() : 'Request failed')
+  if (!response.ok)
+    throw new Error([409, 503].includes(response.status) ? await response.text() : 'Request failed')
   return response.json()
+}
+
+// The browser can request a terminal and observe its progress. Approval and
+// the entire package manager conversation stay on the terminal's TTY.
+let session = { phase: 'Loading' }
+let opening = false
+let poll
+const active = () => ['Opening', 'Confirming', 'Running'].includes(session.phase)
+const statuses = {
+  Loading: 'Checking the local terminal…',
+  Idle: 'Run yay -Syu in your terminal. This includes eligible AUR packages, even when the list below is empty.',
+  Opening: 'Opening your terminal…',
+  Confirming: 'Waiting for you to confirm yay -Syu in the terminal. Press Enter there to cancel.',
+  Running: 'Review the prompts in your terminal. ArchPilot will refresh when yay exits.',
+  Finished: 'yay exited normally. Check the terminal for details and History for package changes.',
+  Cancelled: 'Cancelled before yay started.',
+  Failed: 'The upgrade did not complete. Review the terminal output before trying again.',
+  Interrupted: 'The terminal closed or did not open. Check the terminal and package history before retrying.',
+  Busy: 'Pacman is locked. Wait for the other package operation to finish.',
+  Unavailable: 'Requires yay, xdg-terminal-exec and a regular systemd user session on this desktop.',
+  Unknown: 'Cannot read the upgrade status. Check your terminal and refresh ArchPilot.',
+}
+function upgradePanel() {
+  const phase = session.phase
+  const busy = active() || opening
+  const blocked = busy || ['Loading', 'Unavailable', 'Unknown'].includes(phase)
+  const color = ['Interrupted', 'Busy', 'Failed', 'Unknown'].includes(phase)
+    ? 'gold'
+    : phase === 'Finished'
+      ? 'mint'
+      : 'blue'
+  const since = session.id
+    ? ' · Started ' + shortDate(new Date(session.id)) + ' at ' + clock(new Date(session.id))
+    : ''
+  return `<section class="card upgrade ${color}" id="upgrade">
+    <span class="art">${icon('square-terminal')}</span>
+    <div><h2>Full system upgrade</h2>
+    <p role="status">${escape(statuses[phase] || statuses.Unknown)}${escape(since)}</p></div>
+    <button class="primary" id="launch" ${blocked || checking || refreshing ? 'disabled' : ''}
+      title="Open a terminal to confirm yay -Syu for the full system">
+      ${busy ? icon('refresh-cw', 'spin') : icon('terminal')}${busy ? 'Update in progress' : 'Update with yay'}</button>
+  </section>`
+}
+
+function showSession() {
+  if ($('#upgrade')) $('#upgrade').outerHTML = upgradePanel()
+  $('#sync').disabled = checking || refreshing || opening || active()
+  $('#refresh').disabled = checking || refreshing || opening
+  const banner = $('#upgrade-banner')
+  banner.hidden = page === 'updates' || !active()
+  banner.textContent = statuses[session.phase] || ''
+}
+
+async function trackUpgrade() {
+  clearTimeout(poll)
+  if (opening) return
+  const wasActive = active()
+  try {
+    session = await request('upgrade')
+  } catch {
+    session = { phase: 'Unknown' }
+  }
+  showSession()
+  if (active()) {
+    poll = setTimeout(trackUpgrade, 1600)
+  } else if (wasActive && session.phase !== 'Unknown') {
+    if (!['Cancelled', 'Busy'].includes(session.phase)) await refresh()
+    toast(statuses[session.phase])
+  }
+}
+
+async function launchUpgrade() {
+  if (opening || checking || refreshing || active()) return
+  opening = true
+  showSession()
+  try {
+    session = await request('upgrade', 'POST')
+    $('#error').hidden = true
+  } catch (error) {
+    $('#error').textContent = 'Could not start yay. ' + error.message
+    $('#error').hidden = false
+  } finally {
+    opening = false
+    await trackUpgrade()
+  }
 }
 
 async function refresh() {
   if (refreshing || checking) return
   refreshing = true
+  showSession()
   $('#refresh').classList.add('busy')
-  $('#refresh').disabled = $('#sync').disabled = true
   const missing = []
   await Promise.all(
     Object.keys(data).map(async (key) => {
@@ -105,18 +191,18 @@ async function refresh() {
   checkedAt = null
   refreshedAt = new Date()
   refreshing = false
-  $('#refresh').disabled = $('#sync').disabled = false
   $('#refresh').classList.remove('busy')
   $('#error').hidden = !missing.length
   $('#error').textContent =
     'Unavailable data — ' + missing.join(', ') + '. Check the local server and refresh.'
   render()
+  if (!active()) await trackUpgrade()
 }
 
 async function checkUpdates() {
-  if (checking || refreshing) return
+  if (checking || refreshing || active() || opening) return
   checking = true
-  $('#sync').disabled = $('#refresh').disabled = true
+  showSession()
   $('#sync').innerHTML = icon('refresh-cw', 'spin') + '<span>Checking…</span>'
   try {
     const changes = await request('check', 'POST')
@@ -132,7 +218,7 @@ async function checkUpdates() {
     $('#error').textContent = 'Update check failed. ' + error.message + ' Refresh to reload local data.'
   } finally {
     checking = false
-    $('#sync').disabled = $('#refresh').disabled = false
+    showSession()
     $('#sync').innerHTML = icon('cloud-download') + '<span>Check for updates</span>'
   }
 }
@@ -402,7 +488,7 @@ function listConfig() {
       match: () => true,
       heading:
         source +
-        '. AUR updates are excluded. Use Check for updates to query mirrors in an isolated database.',
+        '. This preview covers repository packages only. The full yay upgrade also checks the AUR according to your configuration.',
       render: (rows) =>
         table(
           ['Package', 'Installed', 'Available'],
@@ -437,7 +523,7 @@ function listPage() {
   const date = selectedDay
     ? `<a href="#history" class="tab selected">${escape(selectedDay)}${icon('x')}</a>`
     : ''
-  return `<section class="card list">
+  return `${page === 'updates' ? upgradePanel() : ''}<section class="card list">
     <div class="toolbar"><label class="search">${icon('search')}
       <input id="query" type="search" autocomplete="off" placeholder="Search ${config.label}…" aria-label="Search ${config.label}" value="${escape(query)}">
     </label><span id="results"></span></div>
@@ -542,8 +628,8 @@ function settings() {
     ])}</label>
   </section>
   <section class="card padded"><h2>About ArchPilot</h2>
-    <p>ArchPilot 0.1.0 · Built with Blood by Mark Anthony Llego · MIT</p>
-    <p>ArchPilot reads local system information. The mirror check runs checkupdates on demand. It does not install packages, delete files or restart services.</p>
+    <p>ArchPilot 0.2.0 · Built with Blood by Mark Anthony Llego · MIT</p>
+    <p>Check for updates queries repository mirrors with checkupdates. Update with yay opens a terminal where you can confirm a full upgrade. Enter passwords only in the terminal.</p>
     <p>Refresh reloads the local database, replacing any mirror results. Package cache estimates come from a paccache dry run.</p>
   </section>`
 }
@@ -656,6 +742,7 @@ function render() {
           ? storage()
           : listPage()
   if ($('#rows')) renderRows()
+  showSession()
 }
 
 function menu(open) {
@@ -707,6 +794,7 @@ function schedule() {
 document.addEventListener('click', async (event) => {
   const el = event.target.closest('button, a, [data-row]')
   if (!el) return
+  if (el.id === 'launch') return launchUpgrade()
   const info = el.dataset
   if (el.closest('aside')) menu(false)
   if (info.row != null) inspect(visibleRows[Number(info.row)])

@@ -1339,3 +1339,59 @@ dd {
     animation: none !important;
   }
 }
+.upgrade {
+  display: flex;
+  align-items: center;
+  gap: 17px;
+  padding: 22px;
+}
+.upgrade .art {
+  flex: none;
+  width: 42px;
+  height: 42px;
+}
+.upgrade .icon {
+  width: 19px;
+  height: 19px;
+}
+.upgrade p {
+  color: var(--weak);
+  margin-top: 6px;
+  font-size: 13px;
+  max-width: 78ch;
+}
+.upgrade .primary {
+  margin-left: auto;
+  flex: none;
+}
+.upgrade .primary .icon {
+  width: 16px;
+  height: 16px;
+}
+.upgrade button:disabled {
+  cursor: default;
+}
+#upgrade-banner {
+  display: block;
+  width: min(100%, 1480px);
+  margin: auto;
+  padding: 0 var(--pad) var(--gap);
+  color: var(--blue);
+}
+@media (max-width: 760px) {
+  .upgrade {
+    display: grid;
+    grid-template-columns: 34px 1fr;
+    padding: 16px;
+    gap: 12px;
+  }
+  .upgrade .art {
+    width: 34px;
+    height: 34px;
+    align-self: start;
+  }
+  .upgrade .primary {
+    width: 100%;
+    grid-column: 1 / -1;
+  }
+}

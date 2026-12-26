@@ -1,0 +1,64 @@
+namespace archpilot
+
+test "the updater asks a human on the terminal and defaults to no" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed_text("yes\n")
+        assert !confirm_upgrade()?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        assert confirm_upgrade()?
+        std.sys.Stdio.CaptureControl.feed_text("\n")
+        assert !confirm_upgrade()?
+        std.sys.Stdio.CaptureControl.feed_text("maybe\n")
+        assert !confirm_upgrade()?
+        assert !confirm_upgrade()?
+    }
+}
+
+test "only the current pending launch can claim a terminal session" {
+    let pending = Session { id: 100, phase: .Opening }
+    assert awaiting_terminal(pending, 100)
+    assert awaiting_terminal(pending, 30099)
+    assert !awaiting_terminal(pending, 30100)
+    assert !awaiting_terminal(pending, 50)
+    assert !awaiting_terminal(Session { id: 100, phase: .Running }, 120)
+    assert !awaiting_terminal(Session {}, 0)
+}
+
+test "a launcher passes fixed arguments with no shell evaluation" {
+    let cmd = terminal_command("/example folder/archpilot", 42)
+    assert cmd.program == "/usr/bin/systemd-run"
+    assert cmd.args[3] == "--expand-environment=no"
+    assert cmd.args[5] == "/usr/bin/xdg-terminal-exec"
+    assert cmd.args[8] == "/example folder/archpilot"
+    assert cmd.args[9] == "--yay-session"
+    assert cmd.args[10] == "42"
+    assert cmd.args.len() == 11
+}
+
+test "session data can round trip through an atomic file" {
+    provide { std.sys.MemFs } {
+        let path = "session.json"
+        assert load_session(path).phase == .Idle
+        let state = save_session(path, 123, .Running)?
+        assert load_session(path).phase == .Running
+        assert load_session(path).id == state.id
+        assert std.json.encode(state).contains("\"Running\"")
+    }
+}
+
+test "upgrade launch requires a same-origin POST without user input" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Test, Dashboard } {
+        let path = "/api/upgrade"
+        let base = "Host: localhost:8787\r\nX-ArchPilot: 1\r\n"
+        let same = "Origin: http://localhost:8787\r\nSec-Fetch-Site: same-origin\r\n"
+        let headers = "$base$same"
+        assert http.call(.Get, path, base).status == 200
+        assert http.call(.Post, path, base).status == 403
+        assert http.call(.Post, path, "Host: localhost:8787\r\n$same").status == 403
+        assert http.call(.Post, path, "${base}Origin: https://example.org\r\n").status == 403
+        assert http.call(.Post, path, "${base}Origin: http://localhost:8787\r\n").status == 403
+        assert http.call(.Post, "$path?flags=other", headers).status == 400
+        assert http.call(.Post, path, headers, "anything").status == 400
+        assert http.call(.Post, path, headers).status == 503
+    }
+}

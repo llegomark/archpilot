@@ -1,0 +1,166 @@
+namespace archpilot
+
+priv const YAY: str = "/usr/bin/yay"
+priv const TERMINAL: str = "/usr/bin/xdg-terminal-exec"
+priv const RUNNER: str = "/usr/bin/systemd-run"
+priv const PACMAN_LOCK: str = "/var/lib/pacman/db.lck"
+
+@derive(Copy, Eq, std.Json)
+priv enum Phase {
+    Idle, Opening, Confirming, Running, Finished, Cancelled, Failed, Interrupted, Busy, Unavailable
+}
+
+@derive(Copy, std.Json)
+priv struct Session {
+    priv id: i64 = 0
+    priv phase: Phase = .Idle
+}
+
+priv fn session_path() -> Option<str> {
+    let uid = std.os.current_euid()?
+    if uid == 0 { return .None }
+    .Some("/run/user/$uid/archpilot-yay.json")
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn load_session(path: str) -> Session needs { std.sys.Fs } {
+    std.json.decode<Session>(read(path)) ?? Session {}
+}
+
+priv fn save_session(path: str, id: i64, phase: Phase) -> Session
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = Session { id, phase }
+    std.sys.Fs.write_atomic(path, std.json.encode(state))?
+    state
+}
+
+// A terminal can exit before it reaches the helper. Late launches must not
+// attach to a newer session or bypass a previous cancellation.
+priv fn awaiting_terminal(state: Session, now: i64) -> bool {
+    state.phase == .Opening && state.id > 0 && state.id <= now && now - state.id < 30000
+}
+
+priv fn session_status() -> Session needs { std.sys.Fs, std.sys.Clock } {
+    let unavailable = Session { phase: .Unavailable }
+    let .Some(path) = session_path() else { return unavailable }
+    let state = load_session(path)
+    if state.phase == .Opening && !awaiting_terminal(state, now_ms()) {
+        return Session { id: state.id, phase: .Interrupted }
+    }
+    if state.phase == .Confirming || state.phase == .Running {
+        // The helper holds this lock across the entire interactive operation.
+        // A signal or closed terminal releases it even without a final write.
+        let guard = std.sys.Fs.lock_path_within(path, std.time.millis(0)) catch {
+            std.sys.IoError { .. } => return state
+        }
+        defer guard.release()
+        let latest = load_session(path)
+        if latest.phase == .Confirming || latest.phase == .Running {
+            return Session { id: latest.id, phase: .Interrupted }
+        }
+        return latest
+    }
+    for file in [YAY, TERMINAL, RUNNER, std.path.parent(path) ?? ""] {
+        if !(std.sys.Fs.exists(file) ?? false) { return unavailable }
+    }
+    state
+}
+
+priv fn terminal_command(program: str, id: i64) -> std.sys.Command {
+    let cmd = std.sys.argv_command([
+        RUNNER, "--user", "--quiet", "--collect", "--expand-environment=no", "--",
+        TERMINAL, "--title=ArchPilot update", "--", program.clone(), "--yay-session", "$id",
+    ])
+    std.sys.timeout(mut cmd, 5000000000)
+    move cmd
+}
+
+priv fn launch_upgrade() -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if session_status().phase == .Unavailable {
+        return http.Response.text(503, "Use a regular account with yay, systemd and xdg-terminal-exec.")
+    }
+    let .Some(path) = session_path() else { return http.Response.status(403) }
+    let guard = std.sys.Fs.lock_path_within(path, std.time.millis(0)) catch {
+        std.sys.IoError { .. } => return http.Response.text(409, "Another update window is open.")
+    }
+    defer guard.release()
+    let id = now_ms()
+    if awaiting_terminal(load_session(path), id) {
+        return http.Response.text(409, "Another update window is opening.")
+    }
+    if std.sys.Fs.exists(PACMAN_LOCK)? {
+        return http.Response.text(409, "Pacman is locked. Wait for the current package operation to finish.")
+    }
+    let cmd = terminal_command(std.sys.Process.self_path()?, id)
+    let state = save_session(path, id, .Opening)?
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            let _ = save_session(path, id, .Failed)?
+            return http.Response.text(503, "Could not start the terminal launcher.")
+        }
+    }
+    if result.status is .Code { code } {
+        if code == 0 && !result.timed_out { return http.Response.json(202, state) }
+    }
+    let _ = save_session(path, id, .Failed)?
+    http.Response.text(503, "Could not open a terminal. Check your systemd user session.")
+}
+
+// No command, flags or package names are accepted from the browser. The only
+// approval that can start yay is a positive answer from a real terminal.
+priv fn confirm_upgrade() -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return false }
+    std.sys.Stdio.write_out("\nArchPilot    Full system upgrade\n\n")?
+    std.sys.Stdio.write_out("Run yay -Syu for repository and AUR packages? [y/N] ")?
+    let reply = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut reply)?
+    let answer = std.text.ascii_lower_str((reply.to_str() ?? "").trim())
+    answer == "y" || answer == "yes"
+}
+
+priv fn run_yay() -> Phase needs { std.sys.Process } {
+    let cmd = std.sys.RawCommand {
+        argv: [std.bytes.Bytes.from_vec(std.bytes.of_str(YAY)), std.bytes.Bytes.from_vec(std.bytes.of_str("-Syu"))],
+        cwd: "",
+    }
+    let streams = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let status = std.sys.run_raw_inherit(cmd, streams) catch {
+        std.sys.IoError { .. } => return .Failed
+    }
+    if status is .Code { code } {
+        if code == 0 { return .Finished }
+    }
+    .Failed
+}
+
+priv fn interactive_upgrade(id: i64) -> Phase
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(path) = session_path() else { return .Unavailable }
+    let guard = std.sys.Fs.lock_path_within(path, std.time.millis(6000))?
+    defer guard.release()
+    let state = load_session(path)
+    if state.id != id || !awaiting_terminal(state, now_ms()) { return .Cancelled }
+    let _ = save_session(path, id, .Confirming)?
+    if !confirm_upgrade()? { return save_session(path, id, .Cancelled)?.phase }
+    if std.sys.Fs.exists(PACMAN_LOCK)? { return save_session(path, id, .Busy)?.phase }
+    let _ = save_session(path, id, .Running)?
+    save_session(path, id, run_yay())?.phase
+}
+
+priv fn terminal_main(id: i64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let phase = interactive_upgrade(id)?
+    if phase == .Cancelled { return 0 }
+    if !std.sys.Stdio.is_tty(0) { return 1 }
+    let result = if phase == .Finished { "yay finished." } else { "Upgrade did not complete. Review the messages above." }
+    std.sys.Stdio.write_out("\n$result Press Enter to close. ")?
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut input)?
+    if phase == .Finished { 0 } else { 1 }
+}
