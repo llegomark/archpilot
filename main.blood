@@ -1,0 +1,82 @@
+namespace archpilot
+
+priv const PORT: u16 = 8787
+
+// Each asset path is a constant. Request targets never reach the filesystem.
+priv fn asset(path: str, mime: str) -> http.Response needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "Missing dashboard asset")
+    }
+    http.Response.bytes(200, move bytes).with_content_type(mime)
+}
+
+priv fn local_request(req: http.Request) -> bool {
+    let host = req.header("Host") ?? ""
+    if host != "127.0.0.1:$PORT" && host != "localhost:$PORT" { return false }
+    let site = req.header("Sec-Fetch-Site") ?? "none"
+    if site != "same-origin" && site != "none" { return false }
+    let origin = req.header("Origin") ?? ""
+    origin.is_empty() || origin == "http://$host"
+}
+
+priv fn reply(mut req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !local_request(req) { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(answer) { return answer }
+    if req.route_id >= 10 && (req.header("X-ArchPilot") ?? "") != "1" {
+        return http.Response.status(403)
+    }
+    match req.route_id {
+        0 => asset("web/index.html", "text/html; charset=utf-8")
+        1 => asset("web/app.css", "text/css; charset=utf-8")
+        2 => asset("web/app.js", "text/javascript; charset=utf-8")
+        3 => asset("web/inter.woff2", "font/woff2")
+        4 => asset("web/icons.svg", "image/svg+xml")
+        5 => asset("web/summit.svg", "image/svg+xml")
+        6 => asset("web/logo.svg", "image/svg+xml")
+        10 => http.Response.json(200, sample())
+        11 => http.Response.json(200, machine())
+        12 => http.Response.json(200, inventory())
+        13 => http.Response.json(200, recent())
+        14 => check_updates()
+        _ => http.Response.status(404)
+    }
+}
+
+priv layer Dashboard: http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/app.css", 1)?
+        b.add(.Get, "/app.js", 2)?
+        b.add(.Get, "/inter.woff2", 3)?
+        b.add(.Get, "/icons.svg", 4)?
+        b.add(.Get, "/summit.svg", 5)?
+        b.add(.Get, "/logo.svg", 6)?
+        b.add(.Get, "/api/sample", 10)?
+        b.add(.Get, "/api/machine", 11)?
+        b.add(.Get, "/api/packages", 12)?
+        b.add(.Get, "/api/history", 13)?
+        b.add(.Post, "/api/check", 14)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        reply(mut req)
+            .with_added_header("Content-Security-Policy", policy)
+            .with_added_header("Cache-Control", "no-store")
+            .with_added_header("X-Content-Type-Options", "nosniff")
+            .with_added_header("Cross-Origin-Resource-Policy", "same-origin")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Dashboard } {
+        let listener = http.listen(PORT)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        std.sys.Stdio.write_out("ArchPilot is listening at http://127.0.0.1:$PORT/\n")?
+        let config = http.Config { max_body: 1024, idle_ms: 15000 }
+        http.serve_on_signals(listener, signals, http.ServeOptions { config, max_conns: 32 }, { _ => .Continue })?
+    }
+}

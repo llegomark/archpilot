@@ -1,0 +1,25 @@
+namespace archpilot
+
+test "CPU sample excludes guest counters and handles idle time" {
+    let a = cpu_time("cpu  40 0 10 50 0 0 0 0 10 0\ncpu0 2 3 4")
+    let b = cpu_time("cpu  60 0 15 115 10 0 0 0 15 0")
+    assert a.total == 100
+    assert (utilization(a, b) ?? 0) == 25
+    assert utilization(b, a).is_none()
+    assert utilization(a, a).is_none()
+    assert utilization(cpu_time(""), a).is_none()
+}
+
+test "memory uses MemAvailable and separates swap" {
+    let m = memory("MemTotal: 8000 kB\nMemFree: 88 kB\nMemAvailable: 512 kB\nSwapTotal: 32 kB")
+    assert m.total == 8000
+    assert m.available == 512
+    assert m.swap == 32
+}
+
+test "missing GPU and malformed telemetry are optional" {
+    assert gpu_info("").is_none()
+    let .Some(gpu) = gpu_info("NVIDIA Test, 12, 49.5, 800, 2048\n") else { assert false; return }
+    assert gpu.total == 2048
+    assert gpu.usage == "12"
+}

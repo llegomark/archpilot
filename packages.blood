@@ -1,0 +1,89 @@
+namespace archpilot
+
+@derive(std.Json)
+priv struct Package {
+    priv name: str
+    priv version: str
+    priv foreign: bool
+    priv orphan: bool
+}
+
+@derive(std.Json)
+priv struct Upgrade {
+    priv name: str
+    priv installed: str
+    priv next: str
+}
+
+@derive(std.Json)
+priv struct Inventory {
+    priv packages: Vec<Package>
+    priv upgrades: Option<Vec<Upgrade>>
+    priv orphans_known: bool
+    priv foreign_known: bool
+    priv database_ms: i64
+}
+
+priv fn upgrades(text: str) -> Vec<Upgrade> {
+    let changes: Vec<Upgrade> = []
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 4 && fields[2] == "->" {
+            changes.push(Upgrade { name: fields[0].clone(), installed: fields[1].clone(), next: fields[3].clone() })
+        }
+    }
+    move changes
+}
+
+priv fn names(text: str) -> Set<str> {
+    let result: Set<str> = Set.new()
+    for name in text.lines() {
+        let _ = result.insert(name.clone())
+    }
+    move result
+}
+
+priv fn packages(installed: str, orphans: str, foreign: str) -> Vec<Package> {
+    let unused = names(orphans)
+    let outside = names(foreign)
+    let rows: Vec<Package> = []
+    for line in installed.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 2 { continue }
+        rows.push(Package {
+            name: cols[0].clone(), version: cols[1].clone(),
+            orphan: unused.contains(cols[0]), foreign: outside.contains(cols[0]),
+        })
+    }
+    move rows
+}
+
+// pacman -Q filters return status 1 without diagnostics for an empty selection.
+priv fn inventory() -> Option<Inventory> needs { std.sys.Process, std.sys.Fs } {
+    let installed = capture(["/usr/bin/pacman", "-Q"])?
+    let unused = capture(["/usr/bin/pacman", "-Qdtq"], 1)
+    let outside = capture(["/usr/bin/pacman", "-Qmq"], 1)
+    let pending = capture(["/usr/bin/pacman", "-Qu"], 1)
+    let database_ms = core_modified()
+    let changes: Option<Vec<Upgrade>> = if database_ms == 0 { .None } else { pending.map { move text => upgrades(text) } }
+    .Some(Inventory {
+        packages: packages(installed, unused ?? "", outside ?? ""),
+        upgrades: move changes, orphans_known: unused.is_some(), foreign_known: outside.is_some(),
+        database_ms,
+    })
+}
+
+priv fn core_modified() -> i64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat("/var/lib/pacman/sync/core.db") catch {
+        std.sys.IoError { .. } => return 0
+    }
+    stat.modified.ns / 1000000
+}
+
+// checkupdates uses its own sync database. Never run pacman -Sy on the host.
+priv fn check_updates() -> http.Response needs { std.sys.Process } {
+    if capture(["/usr/bin/checkupdates", "--nocolor"], 2, 45) is .Some(text) {
+        return http.Response.json(200, upgrades(text))
+    }
+    http.Response.text(503, "Could not refresh the mirror database. Check pacman-contrib, fakeroot and your network.")
+}

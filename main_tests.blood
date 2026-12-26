@@ -1,0 +1,15 @@
+namespace archpilot
+
+test "dashboard serves only known resources and rejects foreign hosts" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Test, Dashboard } {
+        std.sys.Fs.make_dir_all("web")?
+        std.sys.write_text("web/index.html", "ok")?
+        let local = "Host: localhost:8787\r\n"
+        assert http.call(.Get, "/", local).status == 200
+        assert http.call(.Get, "/package.blood", local).status == 404
+        assert http.call(.Get, "/", "Host: other.example\r\n").status == 403
+        assert http.call(.Get, "/", "${local}Sec-Fetch-Site: cross-site\r\n").status == 403
+        assert http.call(.Get, "/api/packages", local).status == 403
+        assert http.call(.Post, "/api/check", local).status == 403
+    }
+}

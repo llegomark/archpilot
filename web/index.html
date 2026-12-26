@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>ArchPilot</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a href="#content" class="skip">Skip to content</a>
+    <button id="backdrop" aria-label="Close navigation" hidden></button>
+    <aside id="sidebar">
+      <a class="brand" href="#overview"><img src="/logo.svg" alt="" width="38" height="38" />ArchPilot</a>
+      <nav aria-label="Main"></nav>
+      <div class="aside-foot">
+        <a href="#settings"
+          ><svg class="icon" aria-hidden="true"><use href="/icons.svg#settings" /></svg>Settings</a
+        >
+        <div id="host"></div>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <button
+          class="square"
+          id="menu"
+          aria-label="Open navigation"
+          aria-controls="sidebar"
+          aria-expanded="false"
+        >
+          <svg class="icon" aria-hidden="true"><use href="/icons.svg#menu" /></svg>
+        </button>
+        <h1>Overview</h1>
+        <span class="spacer"></span>
+        <span id="stamp"></span>
+        <button class="secondary" id="refresh" aria-label="Refresh local data" title="Refresh local data">
+          <svg class="icon" aria-hidden="true"><use href="/icons.svg#refresh-cw" /></svg><span>Refresh</span>
+        </button>
+        <button class="primary" id="sync" title="Check for updates using a separate mirror database">
+          <svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud-download" /></svg
+          ><span>Check for updates</span>
+        </button>
+      </header>
+      <div id="error" role="alert" hidden></div>
+      <div id="content" tabindex="-1"><div class="empty" role="status">Reading system data…</div></div>
+      <noscript>ArchPilot needs JavaScript to display live system data.</noscript>
+    </main>
+    <dialog aria-labelledby="dialog-title"></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

@@ -1,0 +1,71 @@
+namespace archpilot
+
+test "systemd only includes loaded services with intact descriptions" {
+    let rows = services("a.service loaded failed failed Test service\nb.service not-found inactive dead Gone\nbad")
+    assert rows.len() == 1
+    assert rows[0].name == "a.service"
+    assert rows[0].state == "failed"
+    assert rows[0].description == "Test service"
+}
+
+test "volume parsing skips a header and preserves spaces in the mount path" {
+    let rows = volumes("Filesystem Type Size Used Avail Use% Mount\n/dev/sda ext4 1000 600 350 64% /mount point")
+    assert rows.len() == 1
+    assert rows[0].path == "/mount point"
+    assert rows[0].available == 350
+}
+
+test "cache preview excludes signatures and distinguishes missing tools" {
+    let text = "a.pkg.tar.zst\na.pkg.tar.zst.sig\n==> finished dry run: 1 candidates (disk space saved: 7 MiB)"
+    let info = cache_info("12000000 /cache", .Some(text))
+    assert info.total == 12000000
+    assert info.scanned
+    assert info.saving == "7 MiB"
+    assert info.candidates.len() == 1
+    assert !cache_info("", .None).scanned
+    assert cache_info("", .Some("==> no candidate packages found for pruning")).scanned
+}
+
+test "inventory joins foreign and orphan lists by exact name" {
+    let rows = packages("app 1.0\napp-qt 2:1.0-2\nmalformed", "app-qt\n", "app\napp-qt")
+    assert rows.len() == 2
+    assert !rows[0].orphan && rows[0].foreign
+    assert rows[1].orphan && rows[1].foreign
+    let changes = upgrades("app-qt 2:1.0-2 -> 2:1.1-1\nother invalid")
+    assert changes.len() == 1
+    assert changes[0].next == "2:1.1-1"
+}
+
+test "history excludes command arguments and groups changes newest first" {
+    let t = "[2026-01-10T03:45:00+0000]"
+    let log = std.text.join([
+        "$t [PACMAN] Running 'pacman -U private-path'",
+        "$t [ALPM] transaction started",
+        "$t [ALPM] installed demo (1-1)",
+        "$t [ALPM] transaction completed",
+        "$t [ALPM] transaction started",
+        "$t [ALPM] upgraded demo (1-1 -> 2-1)",
+        "$t [ALPM] removed tool (7.2)",
+        "$t [ALPM] running 'private-hook'",
+        "$t [ALPM] installed partial (",
+    ], "\n")
+    let rows = history(log)
+    assert rows.len() == 3
+    assert rows[0].name == "tool"
+    assert rows[0].version == "7.2"
+    assert rows[0].transaction == rows[1].transaction
+    assert rows[1].previous == "1-1"
+    assert rows[1].version == "2-1"
+    assert rows[2].transaction == 1
+    assert !std.json.encode(rows).contains("private")
+}
+
+test "history reads only the local log" {
+    provide { std.sys.MemFs } {
+        assert recent().is_none()
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.write_text("/var/log/pacman.log", "[now] [ALPM] installed test (1)")?
+        let rows = recent() ?? []
+        assert rows.len() == 1
+    }
+}

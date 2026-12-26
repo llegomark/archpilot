@@ -1,0 +1,52 @@
+namespace archpilot
+
+@derive(std.Json)
+priv struct Change {
+    priv date: str
+    priv action: str
+    priv name: str
+    priv version: str
+    priv previous: str
+    priv transaction: u64
+}
+
+// Only pass package records to the browser. In particular, never return command
+// lines, which may include user paths and sensitive arguments.
+priv fn change(line: str, transaction: u64) -> Option<Change> {
+    if !line.starts_with("[") { return .None }
+    let fields = std.text.splitn(line, " ", 5)
+    if fields.len() != 5 || fields[1] != "[ALPM]" || !fields[0].ends_with("]") { return .None }
+    let action = fields[2]
+    if action != "installed" && action != "upgraded" && action != "removed"
+        && action != "downgraded" && action != "reinstalled" { return .None }
+    if !fields[4].starts_with("(") || !fields[4].ends_with(")") { return .None }
+    let versions = std.text.trim_matches(fields[4], "()").split(" -> ")
+    if versions.is_empty() || versions.len() > 2 { return .None }
+    .Some(Change {
+        date: std.text.trim_matches(fields[0], "[]"), action: action.clone(), name: fields[3].clone(),
+        version: versions[versions.len() - 1].clone(),
+        previous: if versions.len() == 2 { versions[0].clone() } else { "" },
+        transaction,
+    })
+}
+
+priv fn history(text: str) -> Vec<Change> {
+    let rows: Vec<Change> = []
+    let transaction: u64 = 0
+    for line in text.lines() {
+        if line.ends_with(" [ALPM] transaction started") { transaction += 1 }
+        if change(line, transaction) is .Some(entry) { rows.push(move entry) }
+    }
+    rows.reverse()
+    move rows
+}
+
+priv fn recent() -> Option<Vec<Change>> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded("/var/log/pacman.log", 16777216) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text = data.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(history(text))
+}

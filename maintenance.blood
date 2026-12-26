@@ -1,0 +1,112 @@
+namespace archpilot
+
+@derive(std.Json)
+priv struct Service {
+    priv name: str
+    priv state: str
+    priv sub: str
+    priv description: str
+}
+
+priv fn services(text: str) -> Vec<Service> {
+    let rows: Vec<Service> = []
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 4 || cols[1] != "loaded" || !cols[0].ends_with(".service") { continue }
+        rows.push(Service {
+            name: cols[0].clone(), state: cols[2].clone(), sub: cols[3].clone(),
+            description: std.text.join(cols.slice(4, cols.len()), " "),
+        })
+    }
+    move rows
+}
+
+@derive(std.Json)
+priv struct Volume {
+    priv device: str
+    priv fs: str
+    priv total: u64
+    priv used: u64
+    priv available: u64
+    priv path: str
+}
+
+priv fn volumes(text: str) -> Vec<Volume> {
+    let rows: Vec<Volume> = []
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 7 || number(cols[2]) == 0 { continue }
+        rows.push(Volume {
+            device: cols[0].clone(), fs: cols[1].clone(), total: number(cols[2]), used: number(cols[3]),
+            available: number(cols[4]), path: std.text.join(cols.slice(6, cols.len()), " "),
+        })
+    }
+    move rows
+}
+
+@derive(std.Json)
+priv struct Cache {
+    priv total: u64
+    priv candidates: Vec<str>
+    priv saving: str
+    priv scanned: bool
+}
+
+priv fn cache_info(size: str, preview: Option<str>) -> Cache {
+    let first = std.text.split_whitespace(size).get(0) ?? ""
+    let result = Cache { total: number(first), candidates: [], saving: "", scanned: false }
+    let text = preview ?? ""
+    for line in text.lines() {
+        if line.contains(".pkg.tar.") && !line.ends_with(".sig") && !line.starts_with("==>") {
+            result.candidates.push(line.trim())
+        }
+        if line.contains("no candidate packages") { result.scanned = true }
+        if line.contains("disk space saved: ") {
+            let parts = line.split("disk space saved: ")
+            if parts.len() == 2 {
+                result.saving = std.text.trim_matches(parts[1], ")")
+                result.scanned = true
+            }
+        }
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct Machine {
+    priv hostname: str
+    priv kernel: str
+    priv desktop: str
+    priv session: str
+    priv cpu: str
+    priv cores: u64
+    priv services: Option<Vec<Service>>
+    priv volumes: Vec<Volume>
+    priv cache: Cache
+}
+
+priv fn machine() -> Machine needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let units = capture([
+        "/usr/bin/systemctl", "list-units", "--type=service", "--all",
+        "--plain", "--no-legend", "--no-pager", "--full",
+    ])
+    let disk = capture(["/usr/bin/df", "-B1", "--output=source,fstype,size,used,avail,pcent,target", "/", "/home", "/boot"])
+    let size = capture(["/usr/bin/du", "-sb", "/var/cache/pacman/pkg"])
+    let preview = capture(["/usr/bin/paccache", "-d", "-k", "2", "-v"])
+    let processors = read("/proc/cpuinfo")
+    let model = ""
+    let cores: u64 = 0
+    for line in processors.lines() {
+        if line.starts_with("processor") { cores += 1 }
+        if line.starts_with("model name") && model.is_empty() {
+            model = (line.split(":").get(1) ?? "").trim()
+        }
+    }
+    Machine {
+        hostname: read("/proc/sys/kernel/hostname"), kernel: read("/proc/sys/kernel/osrelease"),
+        desktop: std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "",
+        session: std.sys.Env.var("XDG_SESSION_TYPE") ?? "",
+        cpu: move model, cores, services: units.map { move text => services(text) },
+        volumes: volumes(disk ?? ""), cache: cache_info(size ?? "", preview),
+    }
+}
