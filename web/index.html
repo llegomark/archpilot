@@ -15,6 +15,9 @@
     <button id="backdrop" aria-label="Close navigation" hidden></button>
     <aside id="sidebar">
       <a class="brand" href="#overview"><img src="/logo.svg" alt="" width="38" height="38" />ArchPilot</a>
+      <button class="square" id="close-menu" aria-label="Close navigation">
+        <svg class="icon" aria-hidden="true"><use href="/icons.svg#x" /></svg>
+      </button>
       <nav aria-label="Main"></nav>
       <div class="aside-foot">
         <a href="#settings"
@@ -40,7 +43,12 @@
         <button class="secondary" id="refresh" aria-label="Refresh local data" title="Refresh local data">
           <svg class="icon" aria-hidden="true"><use href="/icons.svg#refresh-cw" /></svg><span>Refresh</span>
         </button>
-        <button class="primary" id="sync" title="Check for updates using a separate mirror database">
+        <button
+          class="primary"
+          id="sync"
+          aria-label="Check for updates"
+          title="Check for updates using a separate mirror database"
+        >
           <svg class="icon" aria-hidden="true"><use href="/icons.svg#cloud-download" /></svg
           ><span>Check for updates</span>
         </button>

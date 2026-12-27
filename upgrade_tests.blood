@@ -47,7 +47,11 @@ test "session data can round trip through an atomic file" {
 }
 
 test "upgrade launch requires a same-origin POST without user input" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Test, Dashboard } {
+    let state = std.sync.Shared.new_mutex(Previews {})
+    defer state.release_mutex()
+    let queue = std.sync.Channel.new<Check>(1)
+    defer queue.release()
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Test, Dashboard(state, queue) } {
         let path = "/api/upgrade"
         let base = "Host: localhost:8787\r\nX-ArchPilot: 1\r\n"
         let same = "Origin: http://localhost:8787\r\nSec-Fetch-Site: same-origin\r\n"

@@ -1,0 +1,88 @@
+namespace archpilot
+
+test "feed parser decodes headlines and only accepts Arch news links" {
+    let text = r#"<rss><channel><title>Ignore</title>
+        <item><title>A &amp; B</title><link>https://archlinux.org/news/a/</link>
+        <pubDate>Monday</pubDate><description>Hidden</description></item>
+        <item><title>Bad</title><link>https://archlinux.org.invalid/news/b/</link></item>
+        <item><title><![CDATA[<tag>]]></title><link>https://archlinux.org/news/c/</link></item>
+        </channel></rss>"#
+    let items = articles(text) ?? []
+    assert items.len() == 2
+    assert items[0].title == "A & B"
+    assert items[0].date == "Monday"
+    assert items[1].title == "<tag>"
+    assert !std.json.encode(items).contains("Hidden")
+    assert articles("<rss>").is_none()
+    assert articles("<item><title>bad</title><link>file:///secret</link></item>").is_none()
+}
+
+test "one bounded job may run at a time and a closed queue fails cleanly" {
+    let state = std.sync.Shared.new_mutex(Previews {})
+    defer state.release_mutex()
+    let queue = std.sync.Channel.new<Check>(1)
+    defer queue.release()
+    assert begin_check(.Aur, state, queue).status == 202
+    assert begin_check(.News, state, queue).status == 409
+    assert queue.recv()? == .Aur
+    state.with_mutex { mut p => p.busy = .None }
+    queue.close()
+    assert begin_check(.Repository, state, queue).status == 503
+}
+
+test "external checks require explicit same-origin empty requests" {
+    let state = std.sync.Shared.new_mutex(Previews {})
+    defer state.release_mutex()
+    let queue = std.sync.Channel.new<Check>(1)
+    defer queue.release()
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Test, Dashboard(state, queue) } {
+        let host = "Host: localhost:8787\r\n"
+        let headers = "${host}X-ArchPilot: 1\r\n"
+        let local = "${headers}Origin: http://localhost:8787\r\nSec-Fetch-Site: same-origin\r\n"
+        for path in ["/api/aur", "/api/news", "/api/check"] {
+            assert http.call(.Post, path, headers).status == 403
+            assert http.call(.Post, path, local, "flags").status == 400
+            assert http.call(.Post, "$path?url=other", local).status == 400
+        }
+        for path in ["/api/readiness", "/api/dependencies", "/api/processes", "/api/diagnostics", "/api/reports", "/api/previews"] {
+            assert http.call(.Get, path, host).status == 403
+        }
+        assert http.call(.Post, "/api/news", local).status == 202
+        assert http.call(.Get, "/api/previews", headers).status == 200
+        assert queue.len() == 1
+    }
+}
+
+test "installed and source executables resolve their own assets" {
+    assert asset_path("/usr/bin/archpilot", "web/app.js") == "/usr/share/archpilot/web/app.js"
+    assert asset_path("/opt/archpilot", "web/app.js") == "/opt/web/app.js"
+    assert asset_path("/tmp/pkg/usr/bin/archpilot", "web/index.html") == "/tmp/pkg/usr/share/archpilot/web/index.html"
+}
+
+test "configuration review accepts numbered saves and excludes unrelated files" {
+    let list = configs("/etc/a.pacnew\n/etc/b.pacsave.1\n/etc/x.pacorig\n/etc/../bad.pacnew\nrelative.pacnew\n/etc/foo.pacsave.bak\n/etc/x")
+    assert list.len() == 3
+    assert list[1] == "/etc/b.pacsave.1"
+}
+
+test "dependency details preserve providers, constraints and reverse dependencies" {
+    let rows = package_info("Name : alpha\nDepends On : curl>=7  libcurl.so=4-64\nRequired By : app\nInstalled Size : 1 MiB\n\nName : curl\nProvides : libcurl.so=4-64\nDepends On : None\n")
+    assert rows.len() == 2
+    assert rows[0].depends[1] == "libcurl.so=4-64"
+    assert rows[0].required_by[0] == "app"
+    assert rows[0].size == "1 MiB"
+    assert rows[1].depends.is_empty()
+    assert rows[1].provides[0] == "libcurl.so=4-64"
+}
+
+test "launch invalidates both package previews but retains news" {
+    let previews = Previews {
+        repository: .Some([]), repository_ms: 3,
+        aur: .Some([]), aur_ms: 4,
+        news: .Some([Article { title: "Announcement" }]), news_ms: 5,
+    }
+    clear_packages(mut previews)
+    assert previews.repository.is_none() && previews.repository_ms == 0
+    assert previews.aur.is_none() && previews.aur_ms == 0
+    assert previews.news.is_some() && previews.news_ms == 5
+}

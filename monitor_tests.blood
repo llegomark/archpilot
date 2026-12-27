@@ -1,0 +1,94 @@
+namespace archpilot
+
+test "network counters handle whitespace, large values and broken rows" {
+    let rows = interfaces(" eth0: 10000000000 2 0 0 0 0 0 0 43 1 0 0 0 0 0 0\n bad: 3\n../x: 1 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0")
+    assert rows.len() == 1
+    assert rows[0].name == "eth0"
+    assert rows[0].received == 10000000000
+    assert rows[0].sent == 43
+}
+
+test "battery health handles missing design capacity and arithmetic overflow" {
+    assert battery_health(0, 80).is_none()
+    assert battery_health(100, 0).is_none()
+    assert battery_health(std.u64.MAX, 1).is_none()
+    assert (battery_health(40, 50) ?? 0) == 80
+}
+
+test "battery reads matched charge units and ignores AC" {
+    provide { std.sys.MemFs } {
+        let root = "/sys/class/power_supply"
+        std.sys.Fs.make_dir_all("$root/BAT0")?
+        std.sys.Fs.make_dir_all("$root/AC")?
+        std.sys.write_text("$root/AC/type", "Mains")?
+        std.sys.write_text("$root/BAT0/type", "Battery")?
+        std.sys.write_text("$root/BAT0/charge_full", "400")?
+        std.sys.write_text("$root/BAT0/charge_full_design", "500")?
+        std.sys.write_text("$root/BAT0/capacity", "61")?
+        let rows = batteries()
+        assert rows.len() == 1
+        assert (rows[0].health ?? 0) == 80
+        assert (rows[0].charge ?? 0) == 61
+        assert rows[0].cycles.is_none()
+    }
+}
+
+test "DRM accepts card devices and skips connectors" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let dir = "/sys/class/drm/card0/device"
+        std.sys.Fs.make_dir_all("$dir/hwmon/hwmon1")?
+        std.sys.write_text("$dir/vendor", "0x1002")?
+        std.sys.write_text("$dir/gpu_busy_percent", "23")?
+        std.sys.write_text("$dir/hwmon/hwmon1/temp1_input", "51000")?
+        std.sys.Fs.make_dir_all("/sys/class/drm/card0-HDMI/device")?
+        std.sys.write_text("/sys/class/drm/card0-HDMI/device/vendor", "0x1002")?
+        std.sys.Fs.make_dir_all("/sys/class/drm/card1/device")?
+        std.sys.write_text("/sys/class/drm/card1/device/vendor", "0x8086")?
+        std.sys.write_text("/sys/class/drm/card1/gt_cur_freq_mhz", "700")?
+        let rows = graphics()
+        assert rows.len() == 2
+        let encoded = std.json.encode(rows)
+        assert encoded.contains("Intel card1")
+        assert encoded.contains("AMD card0")
+        assert encoded.contains("700")
+        assert encoded.contains("51")
+    }
+}
+
+test "process names retain spaces and invalid pids are dropped" {
+    let rows = processes("  42 R 1.3 512 test process\n0 bad row\nno S 34 89 name")
+    assert rows.len() == 1
+    assert rows[0].name == "test process"
+    assert rows[0].pid == 42
+    assert rows[0].rss == 512
+}
+
+test "boot timing supports minutes and skips unrelated lines" {
+    let rows = slow_units("1min 3.1s example.service\n  200ms root.mount\nnoise")
+    assert rows.len() == 2
+    assert rows[0].elapsed == "1min 3.1s"
+    assert rows[1].unit == "root.mount"
+}
+
+test "SMART fields are optional and a failed health result is preserved" {
+    let row = health(r#"{"smart_status":{"passed":false},"temperature":{"current":48},"nvme_smart_health_information_log":{"percentage_used":9,"media_errors":2}}"#)
+    assert !(row.passed ?? true)
+    assert (row.temperature ?? 0) == 48
+    assert (row.errors ?? 0) == 2
+    assert (row.wear ?? 0) == 9
+    assert row.hours.is_none()
+    assert health("permission denied").passed.is_none()
+}
+
+test "device probes allow only whole nvme and sd devices" {
+    assert drive_name("nvme12n1") && drive_name("sdaa")
+    for bad in ["nvme0n1p2", "sda1", "sd", "nvmen1", "sda/../../", "--scan", "dm-1"] {
+        assert !drive_name(bad)
+    }
+}
+
+test "snapshot paths retain spaces and ignore invalid IDs" {
+    let rows = snapshots("ID 283 gen 24 top level 5 path @snapshots/Backup 1\nID bad path ignored")
+    assert rows.len() == 1
+    assert rows[0].id == 283 && rows[0].path == "@snapshots/Backup 1"
+}

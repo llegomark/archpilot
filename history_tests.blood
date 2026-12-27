@@ -1,0 +1,126 @@
+namespace archpilot
+
+test "an interrupted line resumes once without splitting its transaction" {
+    let first = "[now] [ALPM] transaction started\n[now] [ALPM] installed one (1)\n[now] [ALPM] installed two"
+    let archive = Archive {}
+    ingest(mut archive, 4, first)
+    assert archive.events.len() == 1
+    let full = "$first (2)\n"
+    ingest(mut archive, 4, full)
+    ingest(mut archive, 4, full)
+    assert archive.events.len() == 2
+    assert archive.events[0].name == "two"
+    assert archive.events[0].transaction == archive.events[1].transaction
+    ingest(mut archive, 5, "[later] [ALPM] transaction started\n[later] [ALPM] removed two (2)\n")
+    assert archive.events.len() == 3
+    assert archive.events[0].transaction != archive.events[1].transaction
+}
+
+test "state follows XDG and never writes to a relative home" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "relative")
+        assert state_dir().is_none()
+        std.sys.Env.Test.set("HOME", "/home/test")
+        assert (state_dir() ?? "") == "/home/test/.local/state/archpilot"
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert (state_dir() ?? "") == "/state/archpilot"
+    }
+}
+
+test "archive keeps rotated gzip events and drops command lines on disk" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        std.sys.Fs.make_dir_all("/var/log")?
+        let past = "[old] [ALPM] installed alpha (1)\n[old] [PACMAN] Running 'private'\n"
+        std.sys.Fs.write("/var/log/pacman.log.1.gz", std.compress.gzip.compress(past))?
+        std.sys.write_text(LOG, "[now] [ALPM] installed beta (2)\n")?
+        let first = timeline()
+        assert first.saved && first.current
+        let rows = first.events ?? []
+        assert rows.len() == 2
+        assert rows[0].name == "beta"
+        assert rows[1].name == "alpha"
+        assert !read("/state/archpilot/history.json").contains("private")
+        let second = timeline().events ?? []
+        assert second.len() == 2
+        std.sys.Fs.remove(LOG)?
+        let offline = timeline()
+        assert offline.saved && !offline.current
+        assert (offline.events ?? []).len() == 2
+    }
+}
+
+test "a bad archive can be rebuilt from the active log" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        std.sys.Fs.make_dir_all("/state/archpilot")?
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.write_text("/state/archpilot/history.json", "bad")?
+        std.sys.write_text(LOG, "[now] [ALPM] installed test (1)\n")?
+        let result = timeline()
+        assert result.saved && result.current
+        assert (result.events ?? []).len() == 1
+    }
+}
+
+priv fn append_event() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(LOG, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "[now] [ALPM] upgraded linux (1 -> 2)\n")?
+}
+
+test "report changes start at confirmation and reject truncated logs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/var/log")?
+        let old = "[before] [ALPM] installed alpha (1)\n"
+        std.sys.write_text(LOG, old)?
+        let position = bookmark()
+        append_event()?
+        let changes = session_changes(position)
+        assert changed_kernel(changes)
+        assert (changes ?? []).len() == 1
+        std.sys.write_text(LOG, "")?
+        assert session_changes(position).is_none()
+    }
+}
+
+test "report comparison keeps unavailable distinct from zero new problems" {
+    assert new_items(.None, .Some([])).is_none()
+    assert (new_items(.Some(["old"]), .Some(["old"])) ?? ["bad"]).is_empty()
+    let items = new_items(.Some(["old"]), .Some(["new", "old"])) ?? []
+    assert items.len() == 1 && items[0] == "new"
+}
+
+test "upgrade reports survive reopening and replace the provisional record" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert store_report(Report { id: 10 })
+        assert store_report(Report { id: 10, phase: .Failed, ended_ms: 11 })
+        let rows = reports() ?? []
+        assert rows.len() == 1 && rows[0].phase == .Failed
+        for i in 11..32 {
+            assert store_report(Report { id: i.to_i64(), phase: .Finished })
+        }
+        let saved = reports() ?? []
+        assert saved.len() == 20
+        assert saved[0].id == 31
+        assert saved[19].id == 12
+    }
+}
+
+test "arbitrary invalid sensor readings do not overflow" (seed: u64, mut tape: std.Tape) {
+    let n = tape.pick(1000000)
+    assert (battery_health(n, 100) ?? 0) == n
+    assert battery_health(std.u64.MAX - n, 50).is_none()
+}
+
+test "missing state directory still serves an available package log" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.write_text(LOG, "[now] [ALPM] installed demo (2)\n")?
+        let result = timeline()
+        assert !result.saved && result.current
+        assert (result.events ?? []).len() == 1
+        assert reports().is_none()
+    }
+}

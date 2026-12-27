@@ -1,0 +1,76 @@
+namespace archpilot
+
+@derive(std.Json)
+priv struct Readiness {
+    priv locked: Option<bool>
+    priv modules: Option<bool>
+    priv configs: Option<Vec<str>>
+}
+
+priv fn configs(text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for path in text.lines() {
+        if !path.starts_with("/") || path.contains("/../") || path.len() > 4096 { continue }
+        if path.ends_with(".pacnew") || path.ends_with(".pacsave") || path.ends_with(".pacorig") {
+            paths.push(path.clone())
+        } else if path.contains(".pacsave.") {
+            let pair = std.text.split_once(path, ".pacsave.") ?? std.text.Pair { before: "", after: "" }
+            if parsed(pair.after).is_some() { paths.push(path.clone()) }
+        }
+    }
+    paths.sort()
+    move paths
+}
+
+priv fn pending_configs() -> Option<Vec<str>> needs { std.sys.Process } {
+    capture(["/usr/bin/pacdiff", "--output", "--nocolor"], 0, 10).map { move text => configs(text) }
+}
+
+priv fn readiness() -> Readiness needs { std.sys.Fs, std.sys.Process } {
+    let kernel = read("/proc/sys/kernel/osrelease")
+    let modules: Option<bool> = if kernel.is_empty() || kernel.contains("/") { .None }
+        else { (try std.sys.Fs.exists("/usr/lib/modules/$kernel")).ok() }
+    Readiness { locked: (try std.sys.Fs.exists(PACMAN_LOCK)).ok(), modules, configs: pending_configs() }
+}
+
+@derive(std.Json)
+priv struct Relations {
+    priv name: str = ""
+    priv reason: str = ""
+    priv size: str = ""
+    priv depends: Vec<str> = []
+    priv required_by: Vec<str> = []
+    priv provides: Vec<str> = []
+}
+
+// pacman computes reverse dependencies including providers. Its non-TTY,
+// C-locale output leaves dependency lists on a single line.
+priv fn package_info(text: str) -> Vec<Relations> {
+    let rows: Vec<Relations> = []
+    for block in text.split("\n\n") {
+        let row = Relations {}
+        for line in block.lines() {
+            let pair = std.text.split_once(line, " : ") catch { NotFound {} => continue }
+            let value = pair.after.trim()
+            if value == "None" { continue }
+            match pair.before.trim() {
+                "Name" => row.name = move value
+                "Install Reason" => row.reason = move value
+                "Installed Size" => row.size = move value
+                "Depends On" => row.depends = std.text.split_whitespace(value)
+                "Required By" => row.required_by = std.text.split_whitespace(value)
+                "Provides" => row.provides = std.text.split_whitespace(value)
+                _ => {}
+            }
+        }
+        if !row.name.is_empty() { rows.push(move row) }
+    }
+    move rows
+}
+
+priv fn dependencies() -> Option<Vec<Relations>> needs { std.sys.Process } {
+    let text = capture(["/usr/bin/pacman", "-Qi"], 0, 12)?
+    let rows = package_info(text)
+    if rows.is_empty() { return .None }
+    .Some(move rows)
+}

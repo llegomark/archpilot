@@ -1,6 +1,6 @@
-# ArchPilot
+# ArchPilot 1.0
 
-ArchPilot is a local maintenance dashboard for Arch Linux. It runs a [Blood](https://github.com/anomalyco/blood) server on your machine and opens in a browser. You can see what changed in a package transaction, inspect a failed service, preview cache cleanup, or start an interactive system upgrade with [yay](https://github.com/Jguer/yay).
+ArchPilot is a local maintenance dashboard for Arch Linux. It runs a [Blood](https://github.com/anomalyco/blood) server on your machine and opens in a browser. Check upgrade readiness, monitor hardware and processes, review package dependencies and inspect the results of an interactive upgrade with [yay](https://github.com/Jguer/yay).
 
 ![ArchPilot showing hardware usage, maintenance checks and a two-week package activity chart with sample data](docs/overview.png)
 
@@ -8,12 +8,12 @@ ArchPilot is a local maintenance dashboard for Arch Linux. It runs a [Blood](htt
 
 ## Run it
 
-Use a regular user account on Arch Linux. You need a [Blood installation](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Git, GNU Make and a browser. Blood 0.0.23 was tested on x86-64. Its Linux release requires a compatible CPU.
+Use a regular user account on Arch Linux. You need a [Blood installation](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Git, GNU Make and a browser. ArchPilot pins [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and has been tested on x86-64. The Blood compiler requires a compatible CPU.
 
 Install any missing build tools and optional maintenance utilities with Arch's package manager.
 
 ```sh
-sudo pacman -Syu --needed clang git make pacman-contrib fakeroot xdg-terminal-exec
+sudo pacman -Syu --needed clang git make pacman-contrib fakeroot xdg-terminal-exec curl procps-ng smartmontools btrfs-progs
 ```
 
 After installing Blood, build and start the dashboard from the repository root.
@@ -22,29 +22,56 @@ After installing Blood, build and start the dashboard from the repository root.
 git clone https://github.com/llegomark/archpilot.git
 cd archpilot
 export PATH="$HOME/.blood/bin:$PATH"
+blood toolchain install 0.0.24
 blood pkg fetch
 make run
 ```
 
-Open [http://127.0.0.1:8787](http://127.0.0.1:8787) in the same machine's browser. Press Ctrl+C in the terminal to stop the server. For subsequent runs, execute `./archpilot` from the project root so the server can find `web/`.
+Open [http://127.0.0.1:8787](http://127.0.0.1:8787) in the same machine's browser. Press Ctrl+C in the terminal to stop the server. For subsequent runs, execute `./archpilot`. The executable locates the bundled assets relative to its own path.
 
 The first build needs network access for Blood packages. The browser interface uses bundled HTML, CSS, JavaScript, icons and fonts. It has no Node.js build step or CDN requests.
+
+## Build an Arch package
+
+Install Arch's `base-devel` group and the toolchain above. From the project root, run `make package` as a regular user. This creates a source archive, a PKGBUILD with the archive's SHA-256 checksum, and a local package in `dist/`. Review the PKGBUILD and package contents before installing. For x86-64, use the following commands.
+
+```sh
+pacman -Qlp dist/archpilot-1.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U dist/archpilot-1.0.0-1-x86_64.pkg.tar.zst
+archpilot
+```
+
+Only the build needs Blood and Clang. Installation adds the executable, browser assets, README and licenses. Start the server manually as your regular user. For a staged installation, run `make build` and then `make install PREFIX=/usr DESTDIR="$PWD/dist/stage"`.
 
 ## Using ArchPilot
 
 | View | What you can do |
 | --- | --- |
-| Overview | Inspect CPU, memory, NVIDIA GPU and root filesystem usage. Click a metric for details. Choose a 7, 14 or 30 day chart and select a day to see its events. |
-| Packages | Search installed versions, filter orphaned or foreign packages and open package history. Foreign packages include local builds as well as AUR packages. |
-| Updates | Check repository versions and open a terminal for a full system upgrade with yay. |
-| Services | Filter loaded systemd services by state. Select a failed unit to see its description and copy commands for status and journal inspection. |
-| Storage | Inspect mounts and preview how much space you could recover by retaining two cached versions per package. Expand the preview to review filenames. |
-| History | Filter installations, upgrades, removals, downgrades and reinstalls. Select an event to see version changes and other packages in the same transaction. |
-| Settings | Set the sampling interval, temperature unit and chart period. Preferences stay in your browser. |
+| Overview | Inspect usage, maintenance checks and a 7, 14 or 30 day package chart. Select a date to see its events. |
+| Performance | Follow the last 60 samples, network rates per interface, GPU readings, battery charge and health. |
+| Processes | Search process names, filter states and sort by lifetime CPU average, resident memory, PID or name. Select a process for details. |
+| Packages | Search installed versions and filter orphaned or foreign packages. Follow links to dependencies, virtual providers and reverse dependencies. |
+| Updates | Review disk space, the pacman lock, running kernel modules and failed services. Scan configuration file names, load Arch news or check repository and AUR updates independently. |
+| Services | Filter loaded services and copy status and journal commands for local inspection. |
+| Storage | Inspect mounts and preview cache savings from keeping two versions per package. |
+| Diagnostics | Inspect boot timing, slow systemd units, drive health and Btrfs snapshots. |
+| History | Search package events, filter actions and inspect transactions across refreshes and restarts. |
+| Reports | Review the last 20 ArchPilot upgrades, including new service failures and configuration files, kernel package changes and observed package events. |
+| Settings | Choose a sampling interval, temperature unit and chart period. Preferences stay in your browser. |
 
-**Refresh** reloads local data, including the [pacman](https://man.archlinux.org/man/pacman.8.en) sync database. A zero count can mean that the local database is stale. The Updates view shows the modification date of `core.db` when available.
+### Before upgrading
 
-**Check for updates** runs [checkupdates](https://man.archlinux.org/man/checkupdates.8.en) against configured mirrors using a separate temporary database. The result replaces the local count until you refresh or reload the page. This action needs `pacman-contrib`, `fakeroot` and network access. It can take up to 45 seconds, during which other requests may wait.
+**Refresh** collects local data. The local pacman database can be stale even when it lists zero updates. Review the `core.db` date and run a fresh check when needed. The free-space warnings use 2 GiB for root and 256 MiB for a separate boot mount. They cannot predict the size of an upgrade.
+
+Expand **Configuration files** for paths reported by [pacdiff](https://man.archlinux.org/man/pacdiff.8.en). Copy a suggested comparison command for simple paths if you want to review the differences in a terminal. The dashboard never reads or merges configuration contents.
+
+The following checks use the network only when requested. They run one at a time in a background worker. Results stay in server memory across refreshes. A new upgrade launch clears package previews. Check timestamps before relying on cached results.
+
+- **Check for updates** runs [checkupdates](https://man.archlinux.org/man/checkupdates.8.en) using a separate temporary database. It requires `pacman-contrib`, `fakeroot` and network access.
+- **Updates → AUR updates → Check AUR** runs `yay -Qua --color never`. It can send installed foreign package names to the AUR. Some foreign packages are local builds. The preview depends on yay's settings and AUR availability.
+- **Load news** uses curl and Blood's XML parser to read the [official Arch feed](https://archlinux.org/feeds/news/). Highlighting uses keywords in headlines. Read the announcements to decide which apply to your machine.
+
+Package checks time out after 45 seconds. An active check can delay shutdown until it finishes.
 
 ## Update with yay
 
@@ -53,38 +80,54 @@ Install [yay](https://github.com/Jguer/yay#installation) separately if you do no
 1. Open **Updates**. Choose **Check for updates** for a fresh repository preview. This step is optional.
 2. Select **Update with yay**. ArchPilot opens your preferred desktop terminal and asks whether to run `yay -Syu`. Press Enter to cancel or type `y` to continue.
 3. Review yay's prompts, including any AUR changes. Enter any required password in the terminal only. Keep the terminal open while the upgrade is running.
-4. ArchPilot tracks the session and refreshes package information and history when yay exits. Inspect the terminal output for the final result.
+4. ArchPilot refreshes package data when yay exits. Open **Reports** to review changes. If yay fails, the report still shows observed package events. Check the terminal for the final result.
 
-This runs a full system upgrade, including eligible AUR packages according to your yay configuration. The dashboard list contains only repository updates. Searching or filtering the preview does not restrict what yay checks. The button is available even if the local database shows zero updates.
+This runs a full system upgrade, including eligible AUR packages according to your yay configuration. The repository and AUR lists are independent previews. Searching or filtering the preview does not restrict what yay checks. The button is available even if the local database shows zero updates.
 
 The [upgrade helper](upgrade.blood) launches a fixed command as the current user. The dashboard never receives terminal input, passwords or yay output. A per-user lock prevents duplicate launches. A small status file in `/run/user/<uid>/archpilot-yay.json` stores the launch time and phase so a page reload can resume tracking. If the terminal closes unexpectedly, inspect the package manager state before retrying.
 
-## Scope and limitations
+## Data and limitations
 
-- The server listens on IPv4 loopback only. It has no user authentication. Local processes and other users on the same computer may be able to read the dashboard. Keep it off public networks and run it without elevated privileges.
-- Package changes require confirmation in the terminal. Service inspection and cache previews are read-only. The cache preview uses [paccache](https://man.archlinux.org/man/paccache.8.en) in dry-run mode. Copied commands are for manual inspection.
-- CPU temperature requires a supported `coretemp` or `k10temp` sensor. GPU readings use the first device returned by `nvidia-smi`. Sampling can wake a discrete GPU. Choose **Manual** in Settings to disable periodic sampling.
-- Only the open Overview tab polls hardware. Disk, service, cache and package data update on refresh. The history reader accepts the current UTF-8 `/var/log/pacman.log` up to 16 MiB and excludes command lines. Rotated logs are skipped.
-- The chart groups upgrades, downgrades and reinstalls under **Changed**. History preserves each action separately.
-- Blood is pre-alpha. Its APIs can change between releases. The dashboard uses local HTTP and is intended for personal use.
+- The server listens on IPv4 loopback only and has no user authentication. Other local processes and users on this machine may be able to read the dashboard. Run it without elevated privileges and keep it off public networks. Blood is pre-alpha.
+- ArchPilot writes private JSON files under `$XDG_STATE_HOME/archpilot` or `~/.local/state/archpilot`. `history.json` retains up to 25,000 sanitized package events. `reports.json` retains up to 20 sessions. Each file is limited to 16 MiB. To clear records, stop the server and remove those files. The next refresh can reimport events still in pacman's logs.
+- History reads UTF-8 `/var/log/pacman.log` and can import the most recent `.1` or `.1.gz` rotation at first use. Each input is limited to 16 MiB after decompression. History can have gaps if several rotations occur between refreshes. Commands, hook output, process arguments and terminal input are excluded.
+- Reports compare service states and pending configuration paths before and after yay. Changes during the session may have other causes. Missing data is marked as unknown. A rotation during the upgrade can make package changes unavailable. An interrupted terminal can leave an incomplete report.
+- Hardware polling runs only on visible Overview and Performance pages. The Processes view refreshes independently on the same interval. Manual mode stops all periodic sampling. Network charts sum non-loopback interfaces, which can include overlapping virtual devices. Chart history stays in the tab.
+- CPU temperature uses `coretemp` or `k10temp`. NVIDIA uses `nvidia-smi`, which can wake a discrete GPU. AMD and Intel readings depend on the DRM and hwmon files available in sysfs. The first GPU supplies the overview chart. Battery health is full capacity divided by design capacity.
+- [Boot times](https://man.archlinux.org/man/systemd-analyze.1.en) can overlap. [SMART](https://man.archlinux.org/man/smartctl.8.en) checks cover up to eight NVMe and sd devices. [Btrfs snapshots](https://man.archlinux.org/man/btrfs-subvolume.8.en) are listed for the root filesystem. Device and subvolume access may be restricted. ArchPilot leaves these checks unavailable when permissions are insufficient.
+- Package cache previews use [paccache](https://man.archlinux.org/man/paccache.8.en) in dry-run mode. Package upgrades always require confirmation in a terminal.
 
 ## Development
 
-The Blood entry point in [main.blood](main.blood) provides the HTTP application and an explicit route list. [system.blood](system.blood) collects hardware readings and runs fixed argument lists without a shell. [packages.blood](packages.blood), [maintenance.blood](maintenance.blood) and [history.blood](history.blood) handle pacman, systemd, filesystems and package events. The browser UI lives in [web/](web/).
+The [HTTP application](main.blood) uses explicit routes, fixed local commands and same-origin checks. [Background checks](checks.blood) use a scoped task and bounded channel. [Monitoring](monitor.blood), [readiness](readiness.blood) and [diagnostics](diagnostics.blood) use typed JSON records. [History](history.blood) and [reports](reports.blood) share [atomic storage](state.blood). Browser code lives in [web/](web/).
 
 ```sh
 make verify
+make smoke
 ```
 
-This runs `blood test`, `blood check`, `blood lint` and the release build. The tests exercise parsers, unavailable inputs, filesystem fixtures, HTTP access rules and terminal confirmation. Tests never run yay. See [Blood's style guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/style.md) and run `blood guide` for the installed compiler's conventions.
+`make verify` runs Blood tests, type and ownership checks, lint and a release build. `make smoke` uses Python 3 to run the built server from another directory and exercise its local collectors with temporary state. Port 8787 must be free. Tests never launch yay.
 
-The project has no compiler pin. The [lockfile](package.lock) records the verified first-party package revisions. To update the default Blood installation (separate from Arch system updates), refresh the matching dependencies and run verification, use the following command.
+For browser tests, install Node.js, Playwright and axe-core separately from the app. Run the following from the repository root.
+
+```sh
+tools=$(mktemp -d)
+npm install --prefix "$tools" playwright axe-core
+"$tools/node_modules/.bin/playwright" install chromium
+NODE_PATH="$tools/node_modules" make browser-test
+```
+
+Set `CHROME_PATH` to use an existing Chromium executable instead of downloading Chromium. The tests intercept browser requests with fixtures, exercise keyboard actions and run automated accessibility checks at desktop and mobile widths. For coding conventions, see [Blood's skill](https://github.com/anomalyco/blood/blob/v0.0.24/skills/blood/SKILL.md) and run `blood guide style`.
+
+The [manifest](package.blood) selects the compiler for this repository. The [lockfile](package.lock) records the matching first-party package revisions. Installing the pinned version leaves your default compiler unchanged.
+
+To upgrade Blood and verify ArchPilot with the new compiler, run the following command.
 
 ```sh
 make update
 ```
 
-This is an explicit upgrade. Review changes to `package.lock` and the [Blood release notes](https://github.com/anomalyco/blood/releases) before committing.
+This updates your default Blood installation, advances the project pin if the default is newer, refreshes dependencies and runs `make verify`. Review the [Blood release notes](https://github.com/anomalyco/blood/releases) and changes to `package.blood` and `package.lock` before committing.
 
 ## License
 

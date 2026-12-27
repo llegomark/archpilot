@@ -3,8 +3,19 @@ namespace archpilot
 priv const PORT: u16 = 8787
 
 // Each asset path is a constant. Request targets never reach the filesystem.
-priv fn asset(path: str, mime: str) -> http.Response needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read(path) catch {
+priv fn asset_path(program: str, path: str) -> str {
+    let dir = std.path.parent(program) ?? ""
+    if dir.ends_with("/bin") {
+        let prefix = std.path.parent(dir) ?? "/usr"
+        return "$prefix/share/archpilot/$path"
+    }
+    if dir.is_empty() { return path.clone() }
+    "$dir/$path"
+}
+
+priv fn asset(path: str, mime: str) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    let location = asset_path(std.sys.Process.self_path() ?? "", path)
+    let bytes = std.sys.Fs.read(location) catch {
         std.sys.IoError { .. } => return http.Response.text(404, "Missing dashboard asset")
     }
     http.Response.bytes(200, move bytes).with_content_type(mime)
@@ -19,12 +30,22 @@ priv fn local_request(req: http.Request) -> bool {
     origin.is_empty() || origin == "http://$host"
 }
 
-priv fn reply(mut req: http.Request) -> http.Response
+priv fn reply(mut req: http.Request, state: std.sync.Shared<std.sync.Mutex<Previews>>, queue: std.sync.Channel<Check>) -> http.Response
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if !local_request(req) { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(answer) { return answer }
     if req.route_id >= 10 && (req.header("X-ArchPilot") ?? "") != "1" {
         return http.Response.status(403)
+    }
+    if req.head.method is .Post {
+        let host = req.header("Host") ?? ""
+        if (req.header("Origin") ?? "") != "http://$host" ||
+            (req.header("Sec-Fetch-Site") ?? "") != "same-origin" {
+            return http.Response.status(403)
+        }
+        if req.body_bytes().len() != 0 || req.query().len() != 0 {
+            return http.Response.status(400)
+        }
     }
     match req.route_id {
         0 => asset("web/index.html", "text/html; charset=utf-8")
@@ -34,28 +55,49 @@ priv fn reply(mut req: http.Request) -> http.Response
         4 => asset("web/icons.svg", "image/svg+xml")
         5 => asset("web/summit.svg", "image/svg+xml")
         6 => asset("web/logo.svg", "image/svg+xml")
+        7 => asset("web/panels.js", "text/javascript; charset=utf-8")
         10 => http.Response.json(200, sample())
         11 => http.Response.json(200, machine())
         12 => http.Response.json(200, inventory())
-        13 => http.Response.json(200, recent())
-        14 => check_updates()
+        13 => http.Response.json(200, timeline())
+        14 => begin_check(.Repository, state, queue)
         15 => http.Response.json(200, session_status())
         16 => {
-            let host = req.header("Host") ?? ""
-            if (req.header("Origin") ?? "") != "http://$host" ||
-                (req.header("Sec-Fetch-Site") ?? "") != "same-origin" {
-                return http.Response.status(403)
+            if (state.with_mutex { mut current => current.busy.is_some() }) {
+                return http.Response.text(409, "Wait for the current check to finish.")
             }
-            if req.body_bytes().len() != 0 || req.query().len() != 0 {
-                return http.Response.status(400)
+            let response = launch_upgrade() ?? http.Response.text(503, "Unable to start a local upgrade session.")
+            if response.status == 202 {
+                state.with_mutex { mut current => clear_packages(mut current) }
             }
-            launch_upgrade() ?? http.Response.text(503, "Unable to start a local upgrade session.")
+            move response
         }
+        17 => {
+            let changed = local_database_ms()
+            state.with_mutex { mut current =>
+                if changed > current.aur_ms && current.aur_ms > 0 {
+                    current.aur = .None
+                    current.aur_ms = 0
+                }
+                if changed > current.repository_ms && current.repository_ms > 0 {
+                    current.repository = .None
+                    current.repository_ms = 0
+                }
+                http.Response.json(200, current)
+            }
+        }
+        18 => begin_check(.Aur, state, queue)
+        19 => begin_check(.News, state, queue)
+        20 => http.Response.json(200, readiness())
+        21 => http.Response.json(200, dependencies())
+        22 => http.Response.json(200, process_list())
+        23 => http.Response.json(200, diagnostics())
+        24 => http.Response.json(200, reports())
         _ => http.Response.status(404)
     }
 }
 
-priv layer Dashboard: http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+priv layer Dashboard(state: std.sync.Shared<std.sync.Mutex<Previews>>, queue: std.sync.Channel<Check>): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/app.css", 1)?
@@ -64,6 +106,7 @@ priv layer Dashboard: http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env,
         b.add(.Get, "/icons.svg", 4)?
         b.add(.Get, "/summit.svg", 5)?
         b.add(.Get, "/logo.svg", 6)?
+        b.add(.Get, "/panels.js", 7)?
         b.add(.Get, "/api/sample", 10)?
         b.add(.Get, "/api/machine", 11)?
         b.add(.Get, "/api/packages", 12)?
@@ -71,11 +114,19 @@ priv layer Dashboard: http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env,
         b.add(.Post, "/api/check", 14)?
         b.add(.Get, "/api/upgrade", 15)?
         b.add(.Post, "/api/upgrade", 16)?
+        b.add(.Get, "/api/previews", 17)?
+        b.add(.Post, "/api/aur", 18)?
+        b.add(.Post, "/api/news", 19)?
+        b.add(.Get, "/api/readiness", 20)?
+        b.add(.Get, "/api/dependencies", 21)?
+        b.add(.Get, "/api/processes", 22)?
+        b.add(.Get, "/api/diagnostics", 23)?
+        b.add(.Get, "/api/reports", 24)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-        reply(mut req)
+        reply(mut req, state, queue)
             .with_added_header("Content-Security-Policy", policy)
             .with_added_header("Cache-Control", "no-store")
             .with_added_header("X-Content-Type-Options", "nosniff")
@@ -84,7 +135,7 @@ priv layer Dashboard: http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env,
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, Dashboard } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--yay-session" {
             return terminal_main(std.num.parse_i64(args[1]) ?? 0)?
@@ -96,7 +147,21 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
         defer signals.close() ?? ()
         std.sys.Stdio.write_out("ArchPilot is listening at http://127.0.0.1:$PORT/\n")?
         let config = http.Config { max_body: 1024, idle_ms: 15000 }
-        http.serve_on_signals(listener, signals, http.ServeOptions { config, max_conns: 32 }, { _ => .Continue })?
+        let state = std.sync.Shared.new_mutex(Previews {})
+        defer state.release_mutex()
+        let queue = std.sync.Channel.new<Check>(1)
+        defer queue.release()
+        scope {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let worker = fork { run_checks(state, queue, home) }
+            defer {
+                queue.close()
+                let _ = worker.join_ok()
+            }
+            provide { Dashboard(state, queue) } {
+                http.serve_on_signals(listener, signals, http.ServeOptions { config, max_conns: 32 }, { _ => .Continue })?
+            }
+        }
         0
     }
 }

@@ -79,11 +79,3 @@ priv fn core_modified() -> i64 needs { std.sys.Fs } {
     }
     stat.modified.ns / 1000000
 }
-
-// checkupdates uses its own sync database. Never run pacman -Sy on the host.
-priv fn check_updates() -> http.Response needs { std.sys.Process } {
-    if capture(["/usr/bin/checkupdates", "--nocolor"], 2, 45) is .Some(text) {
-        return http.Response.json(200, upgrades(text))
-    }
-    http.Response.text(503, "Could not refresh the mirror database. Check pacman-contrib, fakeroot and your network.")
-}

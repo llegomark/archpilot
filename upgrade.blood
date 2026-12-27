@@ -140,7 +140,7 @@ priv fn run_yay() -> Phase needs { std.sys.Process } {
 }
 
 priv fn interactive_upgrade(id: i64) -> Phase
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let .Some(path) = session_path() else { return .Unavailable }
     let guard = std.sys.Fs.lock_path_within(path, std.time.millis(6000))?
     defer guard.release()
@@ -150,11 +150,11 @@ priv fn interactive_upgrade(id: i64) -> Phase
     if !confirm_upgrade()? { return save_session(path, id, .Cancelled)?.phase }
     if std.sys.Fs.exists(PACMAN_LOCK)? { return save_session(path, id, .Busy)?.phase }
     let _ = save_session(path, id, .Running)?
-    save_session(path, id, run_yay())?.phase
+    save_session(path, id, record_upgrade(id))?.phase
 }
 
 priv fn terminal_main(id: i64) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let phase = interactive_upgrade(id)?
     if phase == .Cancelled { return 0 }
     if !std.sys.Stdio.is_tty(0) { return 1 }

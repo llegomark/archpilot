@@ -1,0 +1,122 @@
+namespace archpilot
+
+@derive(Copy, Eq, std.Json)
+priv enum Check { Repository, Aur, News }
+
+@derive(std.Json)
+priv struct Article {
+    priv title: str = ""
+    priv link: str = ""
+    priv date: str = ""
+}
+
+@derive(std.Json)
+priv struct Previews {
+    priv busy: Option<Check> = .None
+    priv repository: Option<Vec<Upgrade>> = .None
+    priv repository_ms: i64 = 0
+    priv aur: Option<Vec<Upgrade>> = .None
+    priv aur_ms: i64 = 0
+    priv news: Option<Vec<Article>> = .None
+    priv news_ms: i64 = 0
+}
+
+// Only extract the text fields needed for the list. Never forward feed markup.
+priv fn articles(text: str) -> Option<Vec<Article>> {
+    let parser = xml.Scanner.new()
+    parser.push(text)
+    parser.finish()
+    let rows: Vec<Article> = []
+    let item = Article {}
+    let inside = false
+    let field = ""
+    loop {
+        let step = (try parser.next()).ok()?
+        let .Token { token } = step else { break }
+        let buf = parser.buffer()
+        if token.kind is .StartTag {
+            if token.named(buf, "item") {
+                inside = true
+                item = Article {}
+            }
+            field = if token.named(buf, "title") { "title" }
+                else if token.named(buf, "link") { "link" }
+                else if token.named(buf, "pubDate") { "date" } else { "" }
+        } else if token.kind is .EndTag {
+            if inside && token.named(buf, "item") {
+                if item.link.starts_with("https://archlinux.org/news/") && !item.title.is_empty() {
+                    rows.push(move item)
+                    item = Article {}
+                }
+                if rows.len() >= 20 { break }
+                inside = false
+            }
+            field = ""
+        } else if inside && !field.is_empty() && (token.kind is .Text || token.kind is .Cdata) {
+            let value = if token.kind is .Text { xml.decode(token.content(buf)) }
+                else { std.text.from_utf8_slice(token.content(buf)) ?? "" }
+            if field == "title" { item.title.push(value.trim()) }
+            if field == "link" { item.link.push(value.trim()) }
+            if field == "date" { item.date.push(value.trim()) }
+        }
+    }
+    if rows.is_empty() { return .None }
+    .Some(move rows)
+}
+
+priv fn clear_packages(mut current: Previews) {
+    current.repository = .None
+    current.repository_ms = 0
+    current.aur = .None
+    current.aur_ms = 0
+}
+
+priv fn local_database_ms() -> i64 needs { std.sys.Fs } {
+    let db = std.sys.Fs.stat("/var/lib/pacman/local") catch {
+        std.sys.IoError { .. } => return 0
+    }
+    db.modified.ns / 1000000
+}
+
+priv fn begin_check(job: Check, state: std.sync.Shared<std.sync.Mutex<Previews>>, queue: std.sync.Channel<Check>) -> http.Response {
+    state.with_mutex { mut current =>
+        if current.busy.is_some() { return http.Response.text(409, "Another check is running.") }
+        if queue.try_send(job).is_err() { return http.Response.text(503, "Check worker unavailable.") }
+        current.busy = .Some(job)
+        http.Response.json(202, current)
+    }
+}
+
+// Network work stays off the HTTP loop. Never refresh the host's sync database.
+priv fn run_checks(state: std.sync.Shared<std.sync.Mutex<Previews>>, queue: std.sync.Channel<Check>, home: str)
+    needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        let job = queue.recv() catch { std.sync.ChannelClosed {} => return }
+        let output = match job {
+            .Repository => capture(["/usr/bin/checkupdates", "--nocolor"], 2, 45)
+            .Aur => capture([YAY, "-Qua", "--color", "never"], 1, 45, home)
+            .News => capture(["/usr/bin/curl", "--disable", "--fail", "--silent", "--max-time", "12",
+                "--max-filesize", "1048576", "--proto", "=https", "https://archlinux.org/feeds/news/"], 0, 15)
+        }
+        let feed: Option<Vec<Article>> = if job == .News { articles(output ?? "") } else { .None }
+        let packages: Option<Vec<Upgrade>> = if job == .News { .None } else { output.map { move text => upgrades(text) } }
+        let finished = now_ms()
+        state.with_mutex { mut current =>
+            match job {
+                .Repository => {
+                    current.repository = packages
+                    current.repository_ms = finished
+                }
+                .Aur => {
+                    current.aur = packages
+                    current.aur_ms = finished
+                }
+                .News => {
+                    current.news = feed
+                    current.news_ms = finished
+                }
+            }
+            current.busy = .None
+        }
+    }
+}

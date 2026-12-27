@@ -85,11 +85,15 @@ priv struct Machine {
     priv cache: Cache
 }
 
-priv fn machine() -> Machine needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn system_services() -> Option<Vec<Service>> needs { std.sys.Process } {
     let units = capture([
         "/usr/bin/systemctl", "list-units", "--type=service", "--all",
         "--plain", "--no-legend", "--no-pager", "--full",
     ])
+    units.map { move text => services(text) }
+}
+
+priv fn machine() -> Machine needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let disk = capture(["/usr/bin/df", "-B1", "--output=source,fstype,size,used,avail,pcent,target", "/", "/home", "/boot"])
     let size = capture(["/usr/bin/du", "-sb", "/var/cache/pacman/pkg"])
     let preview = capture(["/usr/bin/paccache", "-d", "-k", "2", "-v"])
@@ -106,7 +110,7 @@ priv fn machine() -> Machine needs { std.sys.Process, std.sys.Fs, std.sys.Env } 
         hostname: read("/proc/sys/kernel/hostname"), kernel: read("/proc/sys/kernel/osrelease"),
         desktop: std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "",
         session: std.sys.Env.var("XDG_SESSION_TYPE") ?? "",
-        cpu: move model, cores, services: units.map { move text => services(text) },
+        cpu: move model, cores, services: system_services(),
         volumes: volumes(disk ?? ""), cache: cache_info(size ?? "", preview),
     }
 }

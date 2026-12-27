@@ -1,0 +1,145 @@
+namespace archpilot
+
+@derive(std.Json)
+priv struct BootUnit {
+    priv unit: str
+    priv elapsed: str
+}
+
+priv fn slow_units(text: str) -> Vec<BootUnit> {
+    let rows: Vec<BootUnit> = []
+    for line in text.lines() {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2 { continue }
+        let last = parts.len() - 1
+        let unit = parts[last]
+        if !unit.contains(".") { continue }
+        rows.push(BootUnit { unit: unit.clone(), elapsed: std.text.join(parts.slice(0, last), " ") })
+        if rows.len() == 15 { break }
+    }
+    move rows
+}
+
+@derive(std.Json)
+priv struct Boot {
+    priv time: Option<str>
+    priv slow: Option<Vec<BootUnit>>
+}
+
+priv fn boot() -> Boot needs { std.sys.Process } {
+    let time = capture(["/usr/bin/systemd-analyze", "--no-pager", "time"])
+    let blame = capture(["/usr/bin/systemd-analyze", "--no-pager", "blame"])
+    Boot { time: move time, slow: blame.map { move text => slow_units(text) } }
+}
+
+@derive(std.Json)
+priv struct Health {
+    priv passed: Option<bool> = .None
+    priv temperature: Option<i64> = .None
+    priv wear: Option<u64> = .None
+    priv hours: Option<u64> = .None
+    priv errors: Option<u64> = .None
+}
+
+priv fn health(text: str) -> Health {
+    let root = std.json.Cursor.new(text)
+    let info = Health {}
+    if (try root.field("smart_status")).ok() is .Some(status) {
+        info.passed = status.opt_bool("passed") ?? .None
+    }
+    if (try root.field("temperature")).ok() is .Some(temp) {
+        info.temperature = temp.opt_i64("current") ?? .None
+    }
+    if (try root.field("power_on_time")).ok() is .Some(time) {
+        info.hours = time.opt_u64("hours") ?? .None
+    }
+    if (try root.field("nvme_smart_health_information_log")).ok() is .Some(nvme) {
+        info.wear = nvme.opt_u64("percentage_used") ?? .None
+        info.errors = nvme.opt_u64("media_errors") ?? .None
+    }
+    move info
+}
+
+// Accept whole physical devices only. A smartctl nonzero bitmask can carry
+// a real failing health report, so inspect its JSON even on a nonzero exit.
+priv fn drive_name(name: str) -> bool {
+    if name.starts_with("nvme") {
+        let ids = (std.text.strip_prefix(name, "nvme") ?? "").split("n")
+        return ids.len() == 2 && parsed(ids[0]).is_some() && parsed(ids[1]).is_some()
+    }
+    if !name.starts_with("sd") || name.len() < 3 { return false }
+    for i in 2..name.len() {
+        if name.byte(i) < 'a' || name.byte(i) > 'z' { return false }
+    }
+    true
+}
+
+priv fn smart(name: str) -> Health needs { std.sys.Process } {
+    if !drive_name(name) { return Health {} }
+    let cmd = std.sys.argv_command(["/usr/bin/smartctl", "-j", "-n", "standby", "-H", "-A", "/dev/$name"])
+    cmd.env = .Some(["PATH=/usr/bin", "LC_ALL=C"])
+    std.sys.timeout(mut cmd, 2000000000)
+    let output = std.sys.run_bytes(cmd, 524288) catch { std.sys.IoError { .. } => return Health {} }
+    if output.timed_out || output.truncated { return Health {} }
+    health(output.stdout.to_str() ?? "")
+}
+
+@derive(std.Json)
+priv struct Drive {
+    priv name: str
+    priv model: str
+    priv sectors: u64
+    priv health: Health
+}
+
+priv fn drives() -> Option<Vec<Drive>> needs { std.sys.Fs, std.sys.Process } {
+    let entries = std.sys.Fs.list("/sys/block") catch { std.sys.IoError { .. } => return .None }
+    let rows: Vec<Drive> = []
+    for entry in entries {
+        if !drive_name(entry.name) { continue }
+        let dir = "/sys/block/${entry.name}"
+        let info = smart(entry.name)
+        if info.temperature.is_none() {
+            let temp = device_temp("$dir/device")
+            if temp > 0 { info.temperature = .Some(temp.to_i64()) }
+        }
+        rows.push(Drive {
+            name: entry.name.clone(), model: read("$dir/device/model"),
+            sectors: number(read("$dir/size")), health: move info,
+        })
+        if rows.len() == 8 { break }
+    }
+    .Some(move rows)
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    priv id: u64
+    priv path: str
+}
+
+priv fn snapshots(text: str) -> Vec<Snapshot> {
+    let rows: Vec<Snapshot> = []
+    for line in text.lines() {
+        if !line.starts_with("ID ") { continue }
+        let parts = std.text.split_once(line, " path ") catch { NotFound {} => continue }
+        let cols = std.text.split_whitespace(parts.before)
+        if cols.len() < 2 || parts.after.is_empty() { continue }
+        let id = number(cols[1])
+        if id > 0 { rows.push(Snapshot { id, path: parts.after.clone() }) }
+    }
+    rows.reverse()
+    move rows
+}
+
+@derive(std.Json)
+priv struct Diagnostics {
+    priv boot: Boot
+    priv drives: Option<Vec<Drive>>
+    priv snapshots: Option<Vec<Snapshot>>
+}
+
+priv fn diagnostics() -> Diagnostics needs { std.sys.Fs, std.sys.Process } {
+    let text = capture(["/usr/bin/btrfs", "subvolume", "list", "-s", "/"])
+    Diagnostics { boot: boot(), drives: drives(), snapshots: text.map { move raw => snapshots(raw) } }
+}

@@ -1,21 +1,46 @@
+import {
+  escape,
+  icon,
+  badge,
+  gib,
+  size,
+  empty,
+  readiness,
+  news,
+  reports,
+  diagnostics,
+  dependencyIndex,
+  relations,
+  performancePanel,
+  point,
+  plot,
+  percent,
+} from './panels.js'
+
 const $ = (selector) => document.querySelector(selector)
-const escape = (value) =>
-  String(value ?? '').replace(
-    /[&<>"']/g,
-    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
-  )
-const icon = (name, cls = '') =>
-  `<svg class="icon ${cls}" aria-hidden="true"><use href="/icons.svg#${name}"/></svg>`
 const pages = {
   overview: ['Overview', 'layout-dashboard'],
+  monitor: ['Performance', 'activity'],
+  processes: ['Processes', 'cpu'],
   packages: ['Packages', 'package'],
   updates: ['Updates', 'cloud-download'],
   services: ['Services', 'cog'],
   storage: ['Storage', 'hard-drive'],
+  diagnostics: ['Diagnostics', 'shield-check'],
   history: ['History', 'history'],
+  reports: ['Reports', 'file-clock'],
   settings: ['Settings', 'settings'],
 }
-const data = { machine: null, sample: null, packages: null, history: null }
+const data = { machine: null, sample: null, packages: null, history: null, readiness: null, previews: null }
+const extra = { processes: undefined, diagnostics: undefined, reports: undefined, dependencies: undefined }
+const loading = new Set()
+let index = dependencyIndex([])
+let archive = {}
+let previous = null
+const points = []
+let processOrder = 'cpu'
+let previewPoll
+let lastSample = null
 const prefs = { interval: 5, unit: 'C', days: 14 }
 try {
   const saved = JSON.parse(localStorage.getItem('archpilot'))
@@ -41,8 +66,6 @@ let visibleRows = []
 const pageSize = 25
 const count = (n) => (n == null ? '—' : n.toLocaleString())
 const ratio = (a, b) => (b > 0 ? Math.max(0, Math.min(100, Math.round((100 * a) / b))) : null)
-const gib = (bytes) => (bytes / 2 ** 30).toFixed(1)
-const size = (bytes) => (bytes < 2 ** 30 ? `${Math.round(bytes / 2 ** 20)} MiB` : `${gib(bytes)} GiB`)
 const clock = (d) => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 // Keep calendar keys independent of locale formatting and UTC offsets.
 const twoDigits = (n) => String(n).padStart(2, '0')
@@ -50,10 +73,9 @@ const day = (d) => `${d.getFullYear()}-${twoDigits(d.getMonth() + 1)}-${twoDigit
 const shortDate = (d) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
 const localDate = (iso) => new Date(iso.replace(/([+-]\d\d)(\d\d)$/, '$1:$2'))
 const services = () => data.machine?.services
-const available = () => data.packages?.upgrades
-const badge = (text, color = '') => `<span class="badge ${color}">${escape(text)}</span>`
+const available = () => (checkedAt ? data.previews.repository : data.packages?.upgrades)
+const aur = () => data.previews?.aur
 const arrow = icon('chevron-right', 'arrow')
-const empty = (text) => `<div class="empty">${escape(text)}</div>`
 const link = (path, text) => `<a class="link" href="#${path}">${text} ${icon('arrow-right')}</a>`
 
 function uptime(seconds) {
@@ -63,7 +85,7 @@ function uptime(seconds) {
 }
 
 function temperature(c) {
-  if (!Number(c)) return ''
+  if (!Number.isFinite(Number(c)) || !Number(c)) return ''
   return Math.round(prefs.unit === 'F' ? c * 1.8 + 32 : c) + '°' + prefs.unit
 }
 
@@ -110,7 +132,7 @@ const statuses = {
 function upgradePanel() {
   const phase = session.phase
   const busy = active() || opening
-  const blocked = busy || ['Loading', 'Unavailable', 'Unknown'].includes(phase)
+  const blocked = data.readiness?.locked || busy || ['Loading', 'Unavailable', 'Unknown'].includes(phase)
   const color = ['Interrupted', 'Busy', 'Failed', 'Unknown'].includes(phase)
     ? 'gold'
     : phase === 'Finished'
@@ -132,7 +154,14 @@ function upgradePanel() {
 function showSession() {
   if ($('#upgrade')) $('#upgrade').outerHTML = upgradePanel()
   $('#sync').disabled = checking || refreshing || opening || active()
-  $('#refresh').disabled = checking || refreshing || opening
+  $('#refresh').disabled = refreshing || opening
+  document.querySelectorAll('[data-check]').forEach((el) => {
+    el.disabled = checking || refreshing || opening || active()
+  })
+  $('#sync').setAttribute('aria-label', checking ? 'Checking…' : 'Check for updates')
+  $('#sync').innerHTML = checking
+    ? icon('refresh-cw', 'spin') + '<span>Checking…</span>'
+    : icon('cloud-download') + '<span>Check for updates</span>'
   const banner = $('#upgrade-banner')
   banner.hidden = page === 'updates' || !active()
   banner.textContent = statuses[session.phase] || ''
@@ -145,13 +174,22 @@ async function trackUpgrade() {
   try {
     session = await request('upgrade')
   } catch {
+    if (wasActive) {
+      poll = setTimeout(trackUpgrade, 4000)
+      toast('Waiting to reconnect to the upgrade session…')
+      return
+    }
     session = { phase: 'Unknown' }
   }
   showSession()
+  if (page === 'reports' && extra.reports && wasActive !== active()) loadPage(true)
   if (active()) {
     poll = setTimeout(trackUpgrade, 1600)
   } else if (wasActive && session.phase !== 'Unknown') {
-    if (!['Cancelled', 'Busy'].includes(session.phase)) await refresh()
+    if (!['Cancelled', 'Busy'].includes(session.phase)) {
+      await refresh()
+      if (page === 'updates') location.hash = 'reports'
+    }
     toast(statuses[session.phase])
   }
 }
@@ -172,23 +210,68 @@ async function launchUpgrade() {
   }
 }
 
+function remember(sample) {
+  data.sample = sample
+  if (!sample || sample.sampled_ms <= (lastSample?.sampled_ms || 0)) return
+  previous = lastSample
+  lastSample = sample
+  points.push(point(sample, previous))
+  if (points.length > 60) points.shift()
+}
+
+const lazyPage = () => (page === 'packages' ? 'dependencies' : Object.hasOwn(extra, page) ? page : null)
+
+async function loadPage(force = false) {
+  const key = lazyPage()
+  if (!key || loading.has(key) || (!force && extra[key] !== undefined)) return
+  loading.add(key)
+  try {
+    extra[key] = await request(key)
+  } catch {
+    extra[key] = null
+  }
+  loading.delete(key)
+  if (key === 'dependencies') index = dependencyIndex(extra[key])
+  if (lazyPage() !== key || refreshing) return
+  if (key === 'processes' && $('#rows')) {
+    if (!$('dialog').open && !$('#rows').contains(document.activeElement)) renderRows()
+  } else if (key !== 'dependencies') render()
+  else if ($('dialog').open && $('#dependency-list')) showRelations($('#dependency-list').dataset.name)
+}
+
+function usePreviews(p) {
+  data.previews = p
+  checkedAt = p?.repository && p.repository_ms ? new Date(p.repository_ms) : null
+  checking = Boolean(p?.busy)
+  clearTimeout(previewPoll)
+  if (checking) previewPoll = setTimeout(trackCheck, 900)
+}
+
 async function refresh() {
-  if (refreshing || checking) return
+  if (refreshing) return
   refreshing = true
   showSession()
   $('#refresh').classList.add('busy')
   const missing = []
   await Promise.all(
     Object.keys(data).map(async (key) => {
+      let result = null
       try {
-        data[key] = await request(key)
+        result = await request(key)
       } catch {
-        data[key] = null
+        /* Show unavailable data below. */
       }
+      if (key === 'sample') remember(result)
+      else if (key === 'history') {
+        archive = result || {}
+        data.history = archive.events
+      } else if (key === 'previews') usePreviews(result)
+      else data[key] = result
       if (!data[key]) missing.push(key)
     }),
   )
-  checkedAt = null
+  for (const key of Object.keys(extra)) extra[key] = undefined
+  index = dependencyIndex([])
   refreshedAt = new Date()
   refreshing = false
   $('#refresh').classList.remove('busy')
@@ -196,30 +279,49 @@ async function refresh() {
   $('#error').textContent =
     'Unavailable data — ' + missing.join(', ') + '. Check the local server and refresh.'
   render()
+  loadPage()
   if (!active()) await trackUpgrade()
 }
 
-async function checkUpdates() {
+function checkError(message) {
+  checking = false
+  $('#error').hidden = false
+  $('#error').textContent = message
+  showSession()
+}
+
+async function trackCheck() {
+  const job = data.previews?.busy
+  try {
+    const p = await request('previews')
+    usePreviews(p)
+    if (!checking) {
+      const label = { Repository: 'Repository', Aur: 'AUR', News: 'News' }[job]
+      const result = p[job?.toLowerCase()]
+      if (page === 'updates' || page === 'overview') render()
+      else navigation()
+      if (result) toast(label + ' check finished · ' + count(result.length) + ' results')
+      else checkError(label + ' check failed. Check the required tools and network access.')
+    }
+    showSession()
+  } catch {
+    checkError('Cannot read check status. Refresh to reconnect.')
+  }
+}
+
+async function checkUpdates(endpoint = 'check') {
   if (checking || refreshing || active() || opening) return
   checking = true
   showSession()
-  $('#sync').innerHTML = icon('refresh-cw', 'spin') + '<span>Checking…</span>'
   try {
-    const changes = await request('check', 'POST')
-    if (!data.packages) throw new Error('Refresh the local package list first.')
-    data.packages.upgrades = changes
-    checkedAt = new Date()
-    if ($('#error').textContent.startsWith('Update check failed')) $('#error').hidden = true
-    if (location.hash === '#updates') navigate()
-    else location.hash = 'updates'
-    toast(changes.length ? `${changes.length} repository updates available` : 'No repository updates found')
+    const p = await request(endpoint, 'POST')
+    $('#error').hidden = true
+    usePreviews(p)
+    if (endpoint === 'check' && location.hash !== '#updates') location.hash = 'updates'
+    else if (page === 'updates') render()
+    toast('Checking ' + { Repository: 'repository mirrors', Aur: 'the AUR', News: 'Arch news' }[p.busy] + '…')
   } catch (error) {
-    $('#error').hidden = false
-    $('#error').textContent = 'Update check failed. ' + error.message + ' Refresh to reload local data.'
-  } finally {
-    checking = false
-    showSession()
-    $('#sync').innerHTML = icon('cloud-download') + '<span>Check for updates</span>'
+    checkError('Could not start check. ' + error.message)
   }
 }
 
@@ -279,7 +381,7 @@ function metrics() {
     [
       'gpu',
       'GPU usage',
-      gpu && Number.isFinite(+gpu.usage) ? +gpu.usage : null,
+      percent(gpu?.usage),
       'mint',
       gpu?.name.replace(/^NVIDIA GeForce /, '').replace(/ Laptop GPU$/, ''),
       temperature(gpu?.temperature),
@@ -299,7 +401,7 @@ function metrics() {
       <span class="metric-name">${icon(art)}${title}</span>
       <span class="value">${value == null ? '—' : value + '<span>%</span>'}
         ${temp ? `<small>${icon('thermometer')}${temp}</small>` : ''}</span>
-      <span class="meter"><i style="width:${value ?? 0}%"></i></span>
+      ${art === 'hard-drive' || points.length < 2 ? `<span class="meter"><i style="width:${value ?? 0}%"></i></span>` : plot(points, art === 'memory-stick' ? 'memory' : art)}
       <small>${escape(hint || 'Unavailable')}</small>
     </button>`,
     )
@@ -395,6 +497,7 @@ function overview() {
   const recent = data.history?.slice(0, 5) || []
   visibleRows = recent
   return `${hero()}<div id="metrics">${metrics()}</div>
+    <div class="overview-links">${link('monitor', 'Live performance')}${link('updates', 'Upgrade readiness')}${link('reports', 'Upgrade reports')}</div>
     <div class="split">${maintenance()}${activity()}</div>
     <section class="card recent"><div class="section-head"><h2>Recent activity</h2>${link('history', 'View all')}</div>
     ${recent.length ? changeTable(recent) : empty('No package events available.')}</section>`
@@ -402,7 +505,7 @@ function overview() {
 
 function table(columns, rows) {
   if (!rows.length) return empty('No matches. Try a different search or filter.')
-  return `<div class="scroll"><table><thead><tr>${columns.map((c) => `<th>${c}</th>`).join('')}<th></th></tr></thead>
+  return `<div class="scroll"><table><thead><tr>${columns.map((c) => `<th scope="col">${c}</th>`).join('')}<th aria-label="Details"></th></tr></thead>
     <tbody>${rows
       .map(
         (row, i) =>
@@ -433,6 +536,22 @@ function changeTable(rows) {
 
 function listConfig() {
   const pkg = data.packages
+  if (page === 'processes') {
+    return {
+      rows: extra.processes,
+      label: 'processes',
+      tabs: { all: 'All', running: 'Running', sleeping: 'Sleeping' },
+      match: (r) =>
+        filter === 'all' || (filter === 'running' ? r.state.startsWith('R') : /^[SDI]/.test(r.state)),
+      heading:
+        'CPU is the average over the lifetime of each process. Memory is resident size. Only executable names are shown.',
+      render: (rows) =>
+        table(
+          ['Process', 'PID', 'CPU', 'Memory', 'State'],
+          rows.map((r) => [escape(r.name), r.pid, escape(r.cpu) + '%', size(r.rss * 1024), escape(r.state)]),
+        ),
+    }
+  }
   if (page === 'packages') {
     return {
       rows: pkg?.packages,
@@ -477,18 +596,25 @@ function listConfig() {
     }
   }
   if (page === 'updates') {
+    const failed = data.previews?.repository_ms && !data.previews.repository
     const source = checkedAt
-      ? 'Checked mirrors at ' + clock(checkedAt)
-      : 'Local pacman database' +
+      ? 'Checked mirrors ' + checkedAt.toLocaleString()
+      : (failed ? 'Mirror check failed. Check pacman-contrib, fakeroot and network access. ' : '') +
+        'Local pacman database' +
         (pkg?.database_ms ? ' · core.db dated ' + new Date(pkg.database_ms).toLocaleDateString() : '')
     return {
-      rows: available(),
+      rows: filter === 'aur' ? aur() : available(),
       label: 'updates',
-      tabs: { all: 'Repository updates' },
+      tabs: { all: 'Repository updates', aur: 'AUR updates' },
       match: () => true,
       heading:
-        source +
-        '. This preview covers repository packages only. The full yay upgrade also checks the AUR according to your configuration.',
+        filter === 'aur'
+          ? (data.previews?.aur_ms
+              ? 'Last AUR check · ' + new Date(data.previews.aur_ms).toLocaleString() + '. '
+              : '') +
+            'Uses yay to query the AUR for installed foreign packages. This sends their names to the AUR.'
+          : source +
+            '. This preview covers repository packages only. The full yay upgrade also checks the AUR according to your configuration.',
       render: (rows) =>
         table(
           ['Package', 'Installed', 'Available'],
@@ -509,7 +635,12 @@ function listConfig() {
     },
     match: (r) =>
       (!selectedDay || r.date.startsWith(selectedDay)) && (filter === 'all' || r.action === filter),
-    heading: 'Package changes from /var/log/pacman.log, newest first.',
+    heading:
+      'Package changes, newest first. ' +
+      (archive.saved
+        ? 'Local archive · up to 25,000 events.'
+        : 'Archive unavailable. Showing the current log.') +
+      (archive.current ? '' : ' Current log unavailable.'),
     render: changeTable,
   }
 }
@@ -523,11 +654,25 @@ function listPage() {
   const date = selectedDay
     ? `<a href="#history" class="tab selected">${escape(selectedDay)}${icon('x')}</a>`
     : ''
-  return `${page === 'updates' ? upgradePanel() : ''}<section class="card list">
+  return `${page === 'updates' ? upgradePanel() + '<div class="split">' + readiness(data, command) + news(data.previews || {}) + '</div>' : ''}<section class="card list">
     <div class="toolbar"><label class="search">${icon('search')}
       <input id="query" type="search" autocomplete="off" placeholder="Search ${config.label}…" aria-label="Search ${config.label}" value="${escape(query)}">
-    </label><span id="results"></span></div>
-    <div class="tabs">${tabs.join('')}${date}</div>
+    </label><span id="results" role="status"></span></div>
+    <div class="tabs">${tabs.join('')}${date}
+      ${page === 'updates' && filter === 'aur' ? '<button class="secondary" data-check="aur">Check AUR</button>' : ''}
+      ${
+        page === 'processes'
+          ? `<label class="sort">Sort by <select id="process-order">${Object.entries({
+              cpu: 'CPU',
+              rss: 'Memory',
+              pid: 'PID',
+              name: 'Name',
+            })
+              .map(([k, v]) => `<option value="${k}" ${k === processOrder ? 'selected' : ''}>${v}</option>`)
+              .join('')}</select></label>`
+          : ''
+      }
+    </div>
     <p class="caption">${escape(config.heading)}</p>
     <div id="rows"></div>
   </section>`
@@ -535,9 +680,24 @@ function listPage() {
 
 function renderRows() {
   const config = listConfig()
+  if (!config.rows) $('#results').textContent = ''
   const untrusted =
     (filter === 'orphans' && !data.packages?.orphans_known) ||
     (filter === 'foreign' && !data.packages?.foreign_known)
+  if (page === 'processes' && config.rows === undefined) {
+    $('#rows').innerHTML = empty('Reading processes…')
+    return
+  }
+  if (page === 'updates' && filter === 'aur' && !config.rows) {
+    $('#rows').innerHTML = empty(
+      data.previews?.busy === 'Aur'
+        ? 'Checking AUR…'
+        : data.previews?.aur_ms
+          ? 'AUR unavailable. Check yay and network access.'
+          : 'Select Check AUR to request a preview.',
+    )
+    return
+  }
   if (!config.rows || untrusted) {
     $('#rows').innerHTML = empty('This data source is unavailable. Refresh to try again.')
     return
@@ -551,10 +711,25 @@ function renderRows() {
           (value) => typeof value === 'string' && value.toLowerCase().includes(needle),
         )),
   )
+  if (page === 'processes')
+    matches.sort((a, b) =>
+      processOrder === 'name'
+        ? a.name.localeCompare(b.name)
+        : processOrder === 'pid'
+          ? a.pid - b.pid
+          : b[processOrder] - a[processOrder] || a.pid - b.pid,
+    )
   const n = matches.length
   offset = Math.min(offset, Math.max(0, Math.floor((n - 1) / pageSize) * pageSize))
   visibleRows = matches.slice(offset, offset + pageSize)
-  $('#results').textContent = count(n) + ' ' + config.label
+  const singular = {
+    processes: 'process',
+    events: 'event',
+    services: 'service',
+    packages: 'package',
+    updates: 'update',
+  }
+  $('#results').textContent = count(n) + ' ' + (n === 1 ? singular[config.label] : config.label)
   const next = offset + visibleRows.length
   const paging =
     n <= pageSize
@@ -566,9 +741,11 @@ function renderRows() {
   $('#rows').innerHTML =
     (page === 'updates' && !config.rows.length
       ? empty(
-          checkedAt
-            ? 'No newer repository packages found.'
-            : 'No updates listed locally. Check the mirrors for fresh results.',
+          filter === 'aur'
+            ? 'No newer AUR packages found.'
+            : checkedAt
+              ? 'No newer repository packages found.'
+              : 'No updates listed locally. Check the mirrors for fresh results.',
         )
       : config.render(visibleRows)) + paging
 }
@@ -628,9 +805,9 @@ function settings() {
     ])}</label>
   </section>
   <section class="card padded"><h2>About ArchPilot</h2>
-    <p>ArchPilot 0.2.0 · Built with Blood by Mark Anthony Llego · MIT</p>
+    <p>ArchPilot 1.0.0 · Built with Blood by Mark Anthony Llego · MIT</p>
     <p>Check for updates queries repository mirrors with checkupdates. Update with yay opens a terminal where you can confirm a full upgrade. Enter passwords only in the terminal.</p>
-    <p>Refresh reloads the local database, replacing any mirror results. Package cache estimates come from a paccache dry run.</p>
+    <p>Mirror and AUR results are timestamped and held for this server session. Package cache estimates come from a paccache dry run.</p>
   </section>`
 }
 
@@ -639,14 +816,28 @@ function detail(title, fields, extra = '') {
   dialog.innerHTML = `<div class="section-head"><h2 id="dialog-title">${escape(title)}</h2>
     <button class="square" aria-label="Close details" data-close>${icon('x')}</button></div>
     <dl>${fields.map(([k, v]) => `<div><dt>${escape(k)}</dt><dd>${escape(v || '—')}</dd></div>`).join('')}</dl>${extra}`
-  dialog.showModal()
+  if (!dialog.open) dialog.showModal()
+  dialog.scrollTop = 0
+  dialog.querySelector('[data-close]').focus()
+}
+
+function showRelations(name) {
+  const box = $('#dependency-list')
+  if (box && box.dataset.name === name) box.innerHTML = relations(index.get(name), index)
 }
 
 function inspect(row) {
   if (!row) return
   const name = row.name
   const safeName = /^[a-zA-Z0-9_@.+:-]+$/.test(name)
-  if (page === 'services') {
+  if (page === 'processes') {
+    detail(name, [
+      ['PID', String(row.pid)],
+      ['State', row.state],
+      ['Average CPU', row.cpu + '%'],
+      ['Resident memory', size(row.rss * 1024)],
+    ])
+  } else if (page === 'services') {
     detail(
       name,
       [
@@ -672,8 +863,8 @@ function inspect(row) {
         : '',
     )
   } else {
-    const update = available()?.find((item) => item.name === name)
-    const pkg = data.packages.packages.find((p) => p.name === name)
+    const update = [...(available() || []), ...(aur() || [])].find((item) => item.name === name)
+    const pkg = data.packages?.packages.find((p) => p.name === name)
     detail(
       name,
       [
@@ -683,6 +874,9 @@ function inspect(row) {
         ['Orphaned', pkg && data.packages.orphans_known ? (pkg.orphan ? 'Yes' : 'No') : 'Unknown'],
       ],
       (safeName ? command('pacman -Qi -- ' + name) : '') +
+        (page === 'packages'
+          ? `<div id="dependency-list" data-name="${escape(name)}">${loading.has('dependencies') ? 'Reading dependencies…' : relations(index.get(name), index)}</div>`
+          : '') +
         `<a class="link" data-package="${escape(name)}" href="#history">Show package history ${icon('arrow-right')}</a>`,
     )
   }
@@ -724,24 +918,40 @@ function hardware(kind) {
         ? [
             ['Model', g.name],
             ['Temperature', temperature(g.temperature)],
-            ['Video memory', `${g.used} / ${g.total} MiB`],
+            ['Video memory', g.total ? `${g.used} / ${g.total} MiB` : 'Unavailable'],
           ]
-        : [['Source', 'NVIDIA telemetry unavailable']],
-      command('nvidia-smi'),
+        : [['Source', 'GPU telemetry unavailable']],
+      (g?.name.includes('NVIDIA') ? command('nvidia-smi') : '') + link('monitor', 'All graphics devices'),
     )
 }
 
+function panel() {
+  if (page === 'monitor')
+    return `<div class="section-head intro"><p>Last 60 samples in this tab · ${prefs.interval ? 'Every ' + prefs.interval + ' seconds while visible' : 'Manual refresh'}</p>${link('processes', 'Processes')}</div><div class="panel-stack" id="performance">${performancePanel(data.sample, previous, points, temperature)}</div>`
+  if (page === 'diagnostics' || page === 'reports') {
+    if (extra[page] === undefined) return '<div class="empty" role="status">Reading ' + page + '…</div>'
+    return page === 'diagnostics'
+      ? diagnostics(extra.diagnostics, temperature)
+      : reports(extra.reports, session)
+  }
+  if (page === 'overview') return overview()
+  if (page === 'storage') return storage()
+  if (page === 'settings') return settings()
+  return listPage()
+}
+
 function render() {
+  const focused = document.activeElement
+  const expanded = $('#configs')?.open
+  const cursor = focused?.id === 'query' ? focused.selectionStart : null
   navigation()
-  $('#content').innerHTML =
-    page === 'overview'
-      ? overview()
-      : page === 'settings'
-        ? settings()
-        : page === 'storage'
-          ? storage()
-          : listPage()
+  $('#content').innerHTML = panel()
   if ($('#rows')) renderRows()
+  if (expanded && $('#configs')) $('#configs').open = true
+  if (cursor != null && $('#query')) {
+    $('#query').focus({ preventScroll: true })
+    $('#query').setSelectionRange(cursor, cursor)
+  }
   showSession()
 }
 
@@ -749,6 +959,8 @@ function menu(open) {
   $('#backdrop').hidden = !open
   $('#sidebar').classList.toggle('open', open)
   $('#menu').setAttribute('aria-expanded', String(open))
+  $('main').inert = open
+  if (open) $('#sidebar a[aria-current]')?.focus()
 }
 
 let packageQuery = ''
@@ -756,7 +968,10 @@ function navigate() {
   const [key, tab, date] = location.hash.slice(1).split('/')
   page = Object.hasOwn(pages, key) ? key : 'overview'
   filter = 'all'
-  if (['history', 'services', 'packages', 'updates'].includes(page) && Object.hasOwn(listConfig().tabs, tab))
+  if (
+    ['history', 'services', 'packages', 'updates', 'processes'].includes(page) &&
+    Object.hasOwn(listConfig().tabs, tab)
+  )
     filter = tab
   selectedDay = page === 'history' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : ''
   query = page === 'history' ? packageQuery : ''
@@ -764,22 +979,29 @@ function navigate() {
   offset = 0
   menu(false)
   $('dialog').close()
-  if (refreshedAt) render()
-  else navigation()
+  if (refreshedAt) {
+    render()
+    loadPage(page === 'processes' || page === 'reports')
+    $('#content').focus({ preventScroll: true })
+  } else navigation()
   window.scrollTo(0, 0)
 }
 
 async function sample() {
-  if (sampling || checking || refreshing || page !== 'overview' || document.hidden || !prefs.interval) return
+  if (sampling || refreshing || document.hidden || !prefs.interval) return
+  if (page === 'processes') return loadPage(true)
+  if (page !== 'overview' && page !== 'monitor') return
   sampling = true
   try {
-    data.sample = await request('sample')
+    remember(await request('sample'))
   } catch {
     data.sample = null
   }
   sampling = false
+  if ($('#performance'))
+    $('#performance').innerHTML = performancePanel(data.sample, previous, points, temperature)
   if (!$('#metrics')) return
-  const focused = document.activeElement.dataset.metric
+  const focused = document.activeElement?.dataset.metric
   $('#metrics').innerHTML = metrics()
   if (focused) document.querySelector(`[data-metric="${focused}"]`)?.focus({ preventScroll: true })
   $('.hero').outerHTML = hero()
@@ -794,18 +1016,36 @@ function schedule() {
 document.addEventListener('click', async (event) => {
   const el = event.target.closest('button, a, [data-row]')
   if (!el) return
+  if (el.classList.contains('skip')) {
+    event.preventDefault()
+    $('#content').focus()
+    return
+  }
   if (el.id === 'launch') return launchUpgrade()
+  if (el.dataset.check) return checkUpdates(el.dataset.check)
+  if (el.dataset.dependency) {
+    const target = data.packages?.packages.find((row) => row.name === el.dataset.dependency)
+    if (target) inspect(target)
+    return
+  }
   const info = el.dataset
-  if (el.closest('aside')) menu(false)
+  if (el.closest('aside')) {
+    menu(false)
+    if (el.hash === location.hash) $('#content').focus()
+  }
   if (info.row != null) inspect(visibleRows[Number(info.row)])
   if (info.metric) hardware(info.metric)
   if (info.close != null) $('dialog').close()
   if (info.shift) {
     offset += pageSize * Number(info.shift)
     renderRows()
+    $('#rows td button')?.focus({ preventScroll: true })
     window.scrollTo(0, 0)
   }
-  if (info.package) packageQuery = info.package
+  if (info.package) {
+    packageQuery = info.package
+    $('dialog').close()
+  }
   if (info.copy != null) {
     try {
       await navigator.clipboard.writeText(el.previousElementSibling.textContent)
@@ -823,6 +1063,12 @@ document.addEventListener('input', (event) => {
 })
 document.addEventListener('change', (event) => {
   const el = event.target
+  if (el.id === 'process-order') {
+    processOrder = el.value
+    offset = 0
+    renderRows()
+    return
+  }
   const key = el.id === 'period' ? 'days' : el.dataset.pref
   if (!key) return
   prefs[key] = key === 'unit' ? el.value : Number(el.value)
@@ -838,11 +1084,17 @@ document.addEventListener('change', (event) => {
   }
 })
 $('#menu').onclick = () => menu(true)
-$('#backdrop').onclick = () => menu(false)
+function closeMenu() {
+  menu(false)
+  $('#menu').focus()
+}
+$('#backdrop').onclick = closeMenu
+$('#close-menu').onclick = closeMenu
+matchMedia('(max-width:1080px)').addEventListener('change', () => menu(false))
 $('#refresh').onclick = refresh
-$('#sync').onclick = checkUpdates
+$('#sync').onclick = () => checkUpdates()
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') menu(false)
+  if (e.key === 'Escape' && $('#sidebar').classList.contains('open')) closeMenu()
 })
 document.addEventListener('visibilitychange', sample)
 window.addEventListener('hashchange', navigate)

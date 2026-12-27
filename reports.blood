@@ -1,0 +1,78 @@
+namespace archpilot
+
+@derive(std.Json)
+priv struct Report {
+    priv id: i64
+    priv ended_ms: i64 = 0
+    priv phase: Phase = .Running
+    priv changes: Option<Vec<Change>> = .None
+    priv failed: Option<Vec<str>> = .None
+    priv configs: Option<Vec<str>> = .None
+    priv kernel_changed: bool = false
+}
+
+priv fn reports() -> Option<Vec<Report>> needs { std.sys.Fs, std.sys.Env } {
+    let dir = state_dir()?
+    let path = "$dir/reports.json"
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some([]) }
+    load_state<Vec<Report>>(path)
+}
+
+priv fn store_report(report: Report) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = state_dir() else { return false }
+    let .Some(previous) = reports() else { return false }
+    let rows: Vec<Report> = [report.clone()]
+    for row in previous {
+        if row.id != report.id { rows.push(row.clone()) }
+        if rows.len() == 20 { break }
+    }
+    save_state("$dir/reports.json", rows)
+}
+
+priv fn new_items(before: Option<Vec<str>>, after: Option<Vec<str>>) -> Option<Vec<str>> {
+    let .Some(old) = before else { return .None }
+    let .Some(current) = after else { return .None }
+    .Some([name.clone() for name in current if !old.contains(name)])
+}
+
+priv fn failures() -> Option<Vec<str>> needs { std.sys.Process } {
+    let units = system_services()?
+    .Some([unit.name.clone() for unit in units if unit.state == "failed"])
+}
+
+priv fn session_changes(start: Option<Position>) -> Option<Vec<Change>> needs { std.sys.Fs } {
+    let from = start?
+    let end = bookmark()?
+    if from.inode != end.inode || end.offset < from.offset { return .None }
+    let text = log_text(LOG)?
+    if text.len() < from.offset || !text.is_char_boundary(from.offset) { return .None }
+    .Some(history(text[from.offset..text.len()]))
+}
+
+priv fn changed_kernel(changes: Option<Vec<Change>>) -> bool {
+    let .Some(rows) = changes else { return false }
+    for row in rows {
+        if row.name == "linux" || row.name == "linux-lts" || row.name == "linux-zen" || row.name == "linux-hardened" { return true }
+    }
+    false
+}
+
+priv fn record_upgrade(id: i64) -> Phase
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let report = Report { id }
+    let failed = failures()
+    let configs = pending_configs()
+    let start = bookmark()
+    if std.sys.Fs.exists(PACMAN_LOCK) ?? true { return .Busy }
+    let _ = store_report(report)
+    report.phase = run_yay()
+    report.ended_ms = now_ms()
+    report.changes = session_changes(start)
+    report.kernel_changed = changed_kernel(report.changes)
+    report.failed = new_items(failed, failures())
+    report.configs = new_items(configs, pending_configs())
+    if !store_report(report) {
+        std.sys.Stdio.eprintln("ArchPilot could not save the upgrade report.")
+    }
+    report.phase
+}

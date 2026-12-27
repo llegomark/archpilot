@@ -30,23 +30,113 @@ priv fn change(line: str, transaction: u64) -> Option<Change> {
     })
 }
 
-priv fn history(text: str) -> Vec<Change> {
+priv fn parse_changes(text: str, mut transaction: u64) -> Vec<Change> {
     let rows: Vec<Change> = []
-    let transaction: u64 = 0
     for line in text.lines() {
-        if line.ends_with(" [ALPM] transaction started") { transaction += 1 }
+        if line.ends_with(" [ALPM] transaction started") { transaction = transaction.saturating_add(1) }
         if change(line, transaction) is .Some(entry) { rows.push(move entry) }
     }
     rows.reverse()
     move rows
 }
 
+priv fn history(text: str) -> Vec<Change> {
+    let transaction: u64 = 0
+    parse_changes(text, mut transaction)
+}
+
 priv fn recent() -> Option<Vec<Change>> needs { std.sys.Fs } {
-    let data = std.sys.Fs.read_regular_bounded("/var/log/pacman.log", 16777216) catch {
+    .Some(history(log_text(LOG)?))
+}
+
+priv const LOG: str = "/var/log/pacman.log"
+
+@derive(Copy, std.Json)
+priv struct Position {
+    priv inode: u64 = 0
+    priv offset: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Archive {
+    priv position: Position = Position {}
+    priv transaction: u64 = 0
+    priv events: Vec<Change> = []
+}
+
+@derive(std.Json)
+priv struct Timeline {
+    priv events: Option<Vec<Change>>
+    priv saved: bool
+    priv current: bool
+}
+
+priv fn bookmark() -> Option<Position> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(LOG) catch { std.sys.IoError { .. } => return .None }
+    .Some(Position { inode: stat.inode, offset: stat.len })
+}
+
+priv fn log_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, STATE_LIMIT) catch {
         std.sys.IoError { .. } => return .None
     }
-    let text = data.to_str() catch {
-        std.Malformed { .. } => return .None
+    if path.ends_with(".gz") {
+        let raw = (try std.compress.gzip.decompress(data.view_of(), STATE_LIMIT)).ok()?
+        return (try raw.into_str()).ok()
     }
-    .Some(history(text))
+    (try data.into_str()).ok()
+}
+
+// Never persist a command line or hook. A partial last line is retried on refresh.
+priv fn ingest(mut archive: Archive, inode: u64, text: str) {
+    let start = archive.position.offset
+    if archive.position.inode != inode || start > text.len() ||
+        (start > 0 && text.byte(start - 1) != '\n') {
+        start = 0
+        archive.transaction = archive.transaction.saturating_add(1)
+    }
+    let end = (std.text.rfind(text, "\n") catch { NotFound {} => return }) + 1
+    if start >= end { return }
+    let rows = parse_changes(text[start..end], mut archive.transaction)
+    if !rows.is_empty() {
+        rows.append_move(std.mem.take(mut archive.events))
+        rows.truncate(25000)
+        archive.events = move rows
+    }
+    archive.position = Position { inode, offset: end }
+}
+
+priv fn sync_history(dir: str) -> Timeline needs { std.sys.Fs } {
+    let path = "$dir/history.json"
+    let loaded = load_state<Archive>(path)
+    let existed = loaded.is_some()
+    let archive = loaded ?? Archive {}
+    let .Some(position) = bookmark() else {
+        return Timeline { events: if existed { .Some(move archive.events) } else { .None }, saved: existed, current: false }
+    }
+    if existed && position.inode == archive.position.inode && position.offset == archive.position.offset {
+        return Timeline { events: .Some(move archive.events), saved: true, current: true }
+    }
+    let .Some(text) = log_text(LOG) else {
+        return Timeline { events: if existed { .Some(move archive.events) } else { .None }, saved: existed, current: false }
+    }
+    if !existed || position.inode != archive.position.inode {
+        // Import the most recent rotation, if available. Continue an existing
+        // inode after a rename, without duplicating previously saved changes.
+        for rotated in ["/var/log/pacman.log.1", "/var/log/pacman.log.1.gz"] {
+            let stat = std.sys.Fs.stat(rotated) catch { std.sys.IoError { .. } => continue }
+            if existed && stat.inode != archive.position.inode { continue }
+            if log_text(rotated) is .Some(previous) { ingest(mut archive, stat.inode, previous) }
+            break
+        }
+    }
+    ingest(mut archive, position.inode, text)
+    let saved = save_state(path, archive)
+    Timeline { events: .Some(move archive.events), saved, current: true }
+}
+
+priv fn timeline() -> Timeline needs { std.sys.Fs, std.sys.Env } {
+    if state_dir() is .Some(dir) { return sync_history(dir) }
+    let events = recent()
+    Timeline { current: events.is_some(), saved: false, events: move events }
 }
