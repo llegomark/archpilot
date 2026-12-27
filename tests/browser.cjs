@@ -291,9 +291,32 @@ async function test() {
     await page.getByText(/AUR unavailable/).waitFor()
     await go('settings')
     await page.locator('#interval').selectOption('0')
+    await page.locator('#unit').selectOption('F')
+    await page.locator('#days').selectOption('7')
+    for (const id of ['unit', 'days', 'interval']) {
+      await page.locator('#' + id).evaluate((select) => {
+        select.add(new Option('Unsupported', 'unsupported', false, true))
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    }
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('archpilot'))), {
+      interval: 0,
+      unit: 'F',
+      days: 7,
+    })
     await page.reload()
     await page.locator('#interval').waitFor()
     assert.equal(await page.locator('#interval').inputValue(), '0')
+    assert.equal(await page.locator('#unit').inputValue(), 'F')
+    assert.equal(await page.locator('#days').inputValue(), '7')
+    await page.evaluate(() => {
+      localStorage.setItem('archpilot', JSON.stringify({ interval: -1, unit: 'K', days: 999 }))
+    })
+    await page.reload()
+    await page.locator('#unit').waitFor()
+    assert.equal(await page.locator('#interval').inputValue(), '5')
+    assert.equal(await page.locator('#unit').inputValue(), 'C')
+    assert.equal(await page.locator('#days').inputValue(), '14')
     assert.deepEqual(errors, [])
     assert.deepEqual(violations, [])
     console.log('Browser flows and desktop/mobile axe checks passed.')

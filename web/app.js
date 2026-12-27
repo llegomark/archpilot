@@ -41,12 +41,41 @@ const points = []
 let processOrder = 'cpu'
 let previewPoll
 let lastSample = null
+const choices = {
+  interval: [
+    [0, 'Manual'],
+    [2, '2 seconds'],
+    [5, '5 seconds'],
+    [10, '10 seconds'],
+    [30, '30 seconds'],
+  ],
+  unit: [
+    ['C', 'Celsius'],
+    ['F', 'Fahrenheit'],
+  ],
+  days: [
+    [7, '7 days'],
+    [14, '14 days'],
+    [30, '30 days'],
+  ],
+}
 const prefs = { interval: 5, unit: 'C', days: 14 }
+
+// Only copy canonical values from the choices used to render the controls.
+function setPreference(key, value) {
+  if (!Object.hasOwn(choices, key)) return false
+  const choice = choices[key].find(([option]) => String(option) === value)
+  if (!choice) return false
+  prefs[key] = choice[0]
+  return true
+}
+
 try {
   const saved = JSON.parse(localStorage.getItem('archpilot'))
-  if ([0, 2, 5, 10, 30].includes(saved?.interval)) prefs.interval = saved.interval
-  if ([7, 14, 30].includes(saved?.days)) prefs.days = saved.days
-  if (saved?.unit === 'F') prefs.unit = 'F'
+  for (const key of Object.keys(choices)) {
+    const value = saved?.[key]
+    if (typeof value === typeof prefs[key]) setPreference(key, String(value))
+  }
 } catch {
   /* Storage can be disabled by the browser. */
 }
@@ -86,7 +115,7 @@ function uptime(seconds) {
 
 function temperature(c) {
   if (!Number.isFinite(Number(c)) || !Number(c)) return ''
-  return Math.round(prefs.unit === 'F' ? c * 1.8 + 32 : c) + '°' + prefs.unit
+  return prefs.unit === 'F' ? Math.round(c * 1.8 + 32) + '°F' : Math.round(c) + '°C'
 }
 
 function toast(message) {
@@ -781,28 +810,15 @@ function storage() {
 }
 
 function settings() {
-  const select = (key, choices) =>
-    `<select id="${key}" data-pref="${key}">${choices
+  const select = (key) =>
+    `<select id="${key}">${choices[key]
       .map(([v, label]) => `<option value="${v}" ${prefs[key] === v ? 'selected' : ''}>${label}</option>`)
       .join('')}</select>`
   return `<section class="card padded"><h2>Dashboard preferences</h2>
     <p>Saved in this browser. Live sampling pauses when the tab is hidden.</p>
-    <label class="setting">Hardware refresh ${select('interval', [
-      [0, 'Manual'],
-      [2, '2 seconds'],
-      [5, '5 seconds'],
-      [10, '10 seconds'],
-      [30, '30 seconds'],
-    ])}</label>
-    <label class="setting">Temperature ${select('unit', [
-      ['C', 'Celsius'],
-      ['F', 'Fahrenheit'],
-    ])}</label>
-    <label class="setting">Package activity ${select('days', [
-      [7, '7 days'],
-      [14, '14 days'],
-      [30, '30 days'],
-    ])}</label>
+    <label class="setting">Hardware refresh ${select('interval')}</label>
+    <label class="setting">Temperature ${select('unit')}</label>
+    <label class="setting">Package activity ${select('days')}</label>
   </section>
   <section class="card padded"><h2>About ArchPilot</h2>
     <p>ArchPilot 1.0.0 · Built with Blood by Mark Anthony Llego · MIT</p>
@@ -1069,9 +1085,8 @@ document.addEventListener('change', (event) => {
     renderRows()
     return
   }
-  const key = el.id === 'period' ? 'days' : el.dataset.pref
-  if (!key) return
-  prefs[key] = key === 'unit' ? el.value : Number(el.value)
+  const key = el.id === 'period' ? 'days' : el.id
+  if (!setPreference(key, el.value)) return
   try {
     localStorage.setItem('archpilot', JSON.stringify(prefs))
   } catch {
