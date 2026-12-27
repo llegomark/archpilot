@@ -6,7 +6,13 @@ ArchPilot is a local maintenance dashboard for Arch Linux. It runs a [Blood](htt
 
 *The screenshot uses sample data. The running dashboard reads your machine.*
 
-## Run it
+## Signed releases
+
+Download the [latest release](https://github.com/llegomark/archpilot/releases/latest) and [verify its signatures and checksums](https://github.com/llegomark/archpilot/blob/main/docs/releases.md) before use. On x86-64 Arch Linux you can extract the verified `archpilot-1.0.0-linux-x86_64.tar.gz` archive and run `./archpilot` from the extracted directory. Keep the accompanying `web/` directory beside the executable. To build an Arch package, download the checksummed `archpilot-1.0.0.tar.gz` and `PKGBUILD` together, review the recipe and run `makepkg --clean` in their directory with the build tools below.
+
+See the [security policy](SECURITY.md) for safe operation and private reporting.
+
+## Run it from source
 
 Use a regular user account on Arch Linux. You need a [Blood installation](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Git, GNU Make and a browser. ArchPilot pins [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and has been tested on x86-64. The Blood compiler requires a compatible CPU.
 
@@ -119,6 +125,8 @@ NODE_PATH="$tools/node_modules" make browser-test
 
 Set `CHROME_PATH` to use an existing Chromium executable instead of downloading Chromium. The tests intercept browser requests with fixtures, exercise keyboard actions and run automated accessibility checks at desktop and mobile widths. For coding conventions, see [Blood's skill](https://github.com/anomalyco/blood/blob/v0.0.24/skills/blood/SKILL.md) and run `blood guide style`.
 
+For releases, update the workflow's compiler version, archive digest and bundled Blood notices alongside the toolchain pin. See the [release checklist](https://github.com/llegomark/archpilot/blob/main/docs/releases.md#publishing).
+
 The [manifest](package.blood) selects the compiler for this repository. The [lockfile](package.lock) records the matching first-party package revisions. Installing the pinned version leaves your default compiler unchanged.
 
 To upgrade Blood and verify ArchPilot with the new compiler, run the following command.
@@ -131,4 +139,4 @@ This updates your default Blood installation, advances the project pin if the de
 
 ## License
 
-[MIT](LICENSE) © 2026 Mark Anthony Llego. The bundled [Inter font](licenses/inter.txt) and [Lucide icons](licenses/lucide.txt) retain their respective licenses.
+[MIT](LICENSE) © 2026 Mark Anthony Llego. The bundled [Inter font](licenses/inter.txt) and [Lucide icons](licenses/lucide.txt) retain their respective licenses. Compiled releases also include [Blood and its third-party notices](licenses/blood/THIRD-PARTY-NOTICES.md).
